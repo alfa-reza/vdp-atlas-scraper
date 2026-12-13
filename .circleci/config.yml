@@ -71,7 +71,7 @@ jobs:
                 FAILED="$FAILED $p"
               fi
             done
-            python3 - <<'PY' "$FAILED" "$INTENTIONALLY_SKIPPED"
+            python3 - \<<'PY' "$FAILED" "$INTENTIONALLY_SKIPPED"
             import json, pathlib, sys
             failed = sys.argv[1].split()
             skipped = sys.argv[2].split()

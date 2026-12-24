@@ -5,9 +5,13 @@ require "uri"
 
 module VdpAtlasScraper
   module Platforms
-    # Intigriti: enumerates public programs via the Algolia
-    # programs_prod index, then fetches each program's public scope.
+    # Intigriti: prefers the official Researcher REST API when
+    # INTIGRITI_PAT is set, and falls back to the legacy public scrape
+    # (Algolia programs_prod index + public program scope endpoint) when
+    # the token is absent or the API fails.
     class Intigriti
+      class ApiAuthError < StandardError; end
+
       def self.platform_name
         "intigriti"
       end
@@ -16,6 +20,10 @@ module VdpAtlasScraper
       ALGOLIA_API_KEY = "70d8a3400477311f27ce002ec953aeb0"
       ALGOLIA_APP_ID = "AAZUKSYAR4"
 
+      RESEARCHER_API_BASE = "https://api.intigriti.com/external/researcher"
+      RESEARCHER_PROGRAMS_URL = "#{RESEARCHER_API_BASE}/v1/programs"
+      RESEARCHER_PROGRAMS_PAGE_SIZE = 500
+
       STATUS_NAMES = ["_", "wizard", "draft", "open", "suspended", "closing", "closed", "archived"].freeze
       CONFIDENTIALITY_NAMES = ["_", "inviteonly", "application", "registered", "public"].freeze
       TYPE_NAMES = ["_", "url", "android", "ios", "iprange", "device", "other", "wildcard"].freeze
@@ -23,11 +31,85 @@ module VdpAtlasScraper
 
       attr_reader :failed_ids
 
+      def initialize(http: VdpAtlasScraper::HttpClient.new)
+        @http = http
+      end
+
       def scrape(limit: 0)
         @failed_ids = []
-        http = HttpClient.new
+        @legacy_excluded_program_ids = nil
+        token = ENV["INTIGRITI_PAT"].to_s.strip
+        return scrape_legacy(limit: limit) if token.empty?
 
-        hits = fetch_algolia_programs(http)
+        begin
+          scrape_via_api(token, limit: limit)
+        rescue StandardError => e
+          warn "intigriti: REST API failed (#{e.class}: #{e.message}); falling back to legacy"
+          @failed_ids = []
+          scrape_legacy(limit: limit)
+        end
+      end
+
+      private
+
+      def scrape_via_api(token, limit: 0)
+        headers = api_headers(token)
+        records = begin
+          fetch_api_programs(headers)
+        rescue ApiAuthError => e
+          warn "intigriti: REST API Bearer auth failed (#{e.message}); retrying with Basic auth"
+          basic_headers = api_basic_headers(token)
+          result = fetch_api_programs(basic_headers)
+          headers = basic_headers
+          result
+        end
+        programs = []
+        seen_ids = {}
+        excluded = legacy_excluded_program_ids
+
+        records.each do |h|
+          next unless api_program_eligible?(h)
+          next if excluded[h["id"].to_s]
+
+          company_handle = api_company_handle(h)
+          handle = h["handle"].to_s.strip
+          if company_handle.empty? || handle.empty?
+            missing_id = handle.empty? ? "ig-#{h['id']}" : "ig-#{handle}"
+            @failed_ids << Model.slugify(missing_id)
+            warn "intigriti: skipping API program with missing handle/company: #{h['id']}"
+            next
+          end
+
+          pid = Model.slugify("ig-#{company_handle.downcase}-#{handle.downcase}")
+          next if seen_ids[pid]
+
+          prog = begin
+            build_api_program(h, company_handle, headers)
+          rescue ApiAuthError
+            raise
+          rescue StandardError => e
+            warn "intigriti: REST API program #{handle} failed (#{e.class}: #{e.message}); falling back to legacy for this program"
+            legacy_fallback_for_api_program(h, company_handle)
+          end
+
+          if prog.nil?
+            @failed_ids << pid
+            next
+          end
+
+          seen_ids[pid] = true
+          programs << prog
+          break if limit.positive? && programs.length >= limit
+        end
+
+        raise "intigriti: REST API returned no programs" if programs.empty?
+
+        programs
+      end
+
+      def scrape_legacy(limit: 0)
+        @failed_ids ||= []
+        hits = fetch_algolia_programs(@http)
 
         programs = []
         hits.each do |h|
@@ -39,7 +121,7 @@ module VdpAtlasScraper
                       !h["tacRequired"] && !h["twoFactorRequired"]
 
           prog = begin
-            build_program(http, h)
+            build_program(@http, h)
           rescue StandardError => e
             # One bad program should not break the whole batch; skip it,
             # record its id so sync preserves any prior record, and warn.
@@ -53,7 +135,293 @@ module VdpAtlasScraper
         programs
       end
 
-      private
+      def api_headers(token)
+        {
+          "Authorization" => "Bearer #{token}",
+          "Accept" => "application/json"
+        }
+      end
+
+      def api_basic_headers(token)
+        {
+          "Authorization" => "Basic #{["#{token}:#{token}"].pack('m0')}",
+          "Accept" => "application/json"
+        }
+      end
+
+      def fetch_api_programs(headers)
+        all_records = []
+        offset = 0
+        expected_total = nil
+
+        loop do
+          url = "#{RESEARCHER_PROGRAMS_URL}?limit=#{RESEARCHER_PROGRAMS_PAGE_SIZE}&offset=#{offset}"
+          resp = @http.get(url, headers: headers)
+          raise ApiAuthError, "intigriti: researcher API list: status #{resp.status}" if resp.status == 401
+          raise "intigriti: researcher API list: status #{resp.status}" unless resp.status == 200
+
+          payload = begin
+            JSON.parse(resp.body)
+          rescue JSON::ParserError => e
+            raise "intigriti: researcher API list invalid JSON: #{e.message}"
+          end
+          raise "intigriti: researcher API list invalid payload" unless payload.is_a?(Hash) && payload["records"].is_a?(Array)
+
+          records = payload["records"]
+          max_count = payload["maxCount"].to_s.to_i
+          expected_total = max_count if expected_total.nil? && max_count.positive?
+
+          break if records.empty?
+
+          records.each { |r| all_records << r if r.is_a?(Hash) }
+          offset += records.length
+          break if max_count.positive? && offset >= max_count
+          break if max_count.zero? && records.length < RESEARCHER_PROGRAMS_PAGE_SIZE
+        end
+
+        if expected_total && all_records.length < expected_total
+          raise "intigriti: researcher API list incomplete (#{all_records.length}/#{expected_total})"
+        end
+
+        all_records
+      end
+
+      def api_program_eligible?(h)
+        return false unless h.is_a?(Hash)
+
+        public_confidentiality?(h["confidentialityLevel"]) && open_status?(h["status"])
+      end
+
+      def public_confidentiality?(value)
+        enum_value(value).casecmp?("public") || enum_id(value) == 4
+      end
+
+      def open_status?(value)
+        enum_value(value).casecmp?("open") || enum_id(value) == 3
+      end
+
+      def enum_value(value)
+        if value.is_a?(Hash)
+          value["value"].to_s.strip
+        elsif value.is_a?(String)
+          value.strip
+        else
+          ""
+        end
+      end
+
+      def enum_id(value)
+        return nil unless value.is_a?(Hash)
+
+        raw = value["id"]
+        return raw if raw.is_a?(Integer)
+        return raw.to_i if raw.to_s.match?(/\A\d+\z/)
+
+        nil
+      end
+
+      def api_company_handle(h)
+        explicit = h["companyHandle"].to_s.strip
+        return explicit unless explicit.empty?
+
+        web_links = h["webLinks"]
+        detail = web_links.is_a?(Hash) ? web_links["detail"].to_s.strip : ""
+        company_handle_from_link(detail)
+      end
+
+      def company_handle_from_link(detail)
+        return "" if detail.empty?
+
+        # Covers direct program URLs and unencoded dashboard redirects, including
+        # raw spaces or non-ASCII characters in the company segment.
+        company = company_handle_from_program_path(detail)
+        return company unless company.empty?
+
+        # Covers dashboard redirects whose target is percent-encoded.
+        query = detail.split("?", 2)[1].to_s
+        query.split("&").each do |pair|
+          key, value = pair.split("=", 2)
+          next unless decode_link_component(key) == "redirect" && value
+
+          target = decode_link_component(value)
+          company = company_handle_from_program_path(target)
+          return company unless company.empty?
+        end
+        ""
+      rescue ArgumentError
+        ""
+      end
+
+      def company_handle_from_program_path(value)
+        match = value.to_s.match(%r{/programs/([^/?#&]+)/[^/?#&]+/detail(?:[?#]|\z)})
+        return "" unless match
+
+        decode_link_component(match[1]).strip
+      rescue ArgumentError
+        ""
+      end
+
+      def decode_link_component(value)
+        URI.decode_uri_component(value.to_s)
+      end
+
+      # Programs requiring TAC acceptance or 2FA are excluded by the legacy
+      # scrape too. The Researcher API list omits those flags and its detail
+      # endpoint returns 403 for them, so reuse the public index metadata to
+      # keep API-mode eligibility aligned with legacy behavior.
+      def legacy_excluded_program_ids
+        @legacy_excluded_program_ids ||= begin
+          fetch_algolia_programs(@http).each_with_object({}) do |h, excluded|
+            next unless h.is_a?(Hash)
+            next unless h["tacRequired"] || h["twoFactorRequired"]
+
+            id = h["programId"].to_s
+            excluded[id] = true unless id.empty?
+          end
+        rescue StandardError => e
+          warn "intigriti: legacy eligibility metadata unavailable (#{e.class}: #{e.message}); continuing with API programs"
+          {}
+        end
+      end
+
+      def build_api_program(h, company_handle, headers)
+        program_id = h["id"].to_s.strip
+        raise "intigriti: API program missing id for #{h['handle']}" if program_id.empty?
+
+        url = "#{RESEARCHER_API_BASE}/v1/programs/#{path_escape(program_id)}"
+        resp = @http.get(url, headers: headers)
+        if resp.status == 401
+          raise ApiAuthError, "intigriti: researcher API program #{h['handle']}: status 401"
+        end
+        raise "intigriti: researcher API program #{h['handle']}: status #{resp.status}" unless resp.status == 200
+
+        detail = begin
+          JSON.parse(resp.body)
+        rescue JSON::ParserError => e
+          raise "intigriti: researcher API program #{h['handle']} invalid JSON: #{e.message}"
+        end
+        raise "intigriti: researcher API program #{h['handle']} invalid payload" unless detail.is_a?(Hash)
+
+        map_api_program(h, detail, company_handle)
+      end
+
+      def legacy_fallback_for_api_program(h, company_handle)
+        hit = {
+          "companyHandle" => company_handle,
+          "handle" => h["handle"].to_s,
+          "name" => h["name"].to_s,
+          "minBounty" => h["minBounty"] || {},
+          "maxBounty" => h["maxBounty"] || {}
+        }
+        build_program(@http, hit)
+      rescue StandardError => e
+        warn "intigriti: legacy fallback failed for #{h['handle']}: #{e.class}: #{e.message}"
+        nil
+      end
+
+      def map_api_program(h, detail, company_handle)
+        company = company_handle.to_s.strip
+        handle = h["handle"].to_s.strip
+
+        domains_version = detail["domains"]
+        content = if domains_version.is_a?(Hash)
+                    domains_version["content"]
+                  elsif domains_version.is_a?(Array)
+                    domains_version
+                  else
+                    []
+                  end
+        content = [] unless content.is_a?(Array)
+
+        scope_in = []
+        scope_out = []
+        domains = []
+
+        content.each do |d|
+          next unless d.is_a?(Hash)
+          next unless valid_api_domain_type?(d["type"])
+
+          tname = api_domain_type_name(d["type"])
+          asset = Model.asset(d["endpoint"].to_s, tname)
+          if out_of_scope_tier?(d["tier"])
+            scope_out << asset
+          else
+            scope_in << asset
+            host = host_of_asset_name(asset["target"].to_s)
+            domains << host unless host.empty?
+          end
+        end
+
+        min_bounty = h["minBounty"] || {}
+        max_bounty = h["maxBounty"] || {}
+        min_value = bounty_value(min_bounty)
+        max_value = bounty_value(max_bounty)
+
+        reward_min = min_value.zero? ? nil : min_value
+        reward_max = max_value.zero? ? nil : max_value
+        reward_cur = nil
+        if !max_value.zero? && max_bounty.is_a?(Hash) && max_bounty["currency"].to_s != ""
+          reward_cur = max_bounty["currency"].to_s
+        end
+
+        Model.program(
+          id: "ig-#{company.downcase}-#{handle.downcase}",
+          platform: "intigriti",
+          name: h["name"].to_s,
+          program_url: "https://www.intigriti.com/programs/#{path_escape(company)}/#{path_escape(handle)}/detail",
+          website: nil,
+          country_code: Country.derive(domains),
+          country_basis: "domain",
+          org_type: OrgType.derive(domains),
+          offers_bounties: max_value.positive?,
+          reward_min: reward_min,
+          reward_max: reward_max,
+          reward_currency: reward_cur,
+          safe_harbor: safe_harbor_from_detail(detail),
+          submission_state: "open",
+          managed: false,
+          scope_in_count: scope_in.length,
+          scope_out_count: scope_out.length
+        )
+      end
+
+      def valid_api_domain_type?(type)
+        return false if type.nil?
+
+        value = enum_value(type)
+        return false if value == "_"
+
+        id = enum_id(type)
+        return false if value.empty? && (id.nil? || id <= 0)
+
+        true
+      end
+
+      def api_domain_type_name(type)
+        name = enum_value(type).downcase
+        name.empty? || name == "_" ? "other" : name
+      end
+
+      def out_of_scope_tier?(tier)
+        value = enum_value(tier).downcase
+        normalized = value.gsub(/[^a-z]+/, " ").strip
+        return true if normalized.include?("out") && normalized.include?("scope")
+
+        enum_id(tier) == 5
+      end
+
+      def safe_harbor_from_detail(detail)
+        roe = detail["rulesOfEngagement"]
+        content = roe.is_a?(Hash) ? roe["content"] : nil
+        return "unknown" unless content.is_a?(Hash)
+
+        flag = if content.key?("safeHarbour")
+                 content["safeHarbour"]
+               elsif content.key?("safeHarbor")
+                 content["safeHarbor"]
+               end
+        flag == true ? "stated" : "unknown"
+      end
 
       def fetch_algolia_programs(http)
         all_hits = []
@@ -203,7 +571,7 @@ module VdpAtlasScraper
         return 0 unless v.is_a?(Numeric)
 
         # Emit whole-number rewards as integers without a trailing ".0".
-        if v.is_a?(Float) && v.finite? && v == v.trunc
+        if v.is_a?(Float) && v.finite? && v == v.truncate
           v.to_i
         else
           v

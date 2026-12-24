@@ -1478,4 +1478,390 @@ class TestScraperRegressions < Minitest::Test
     assert_nil p1["scope_in_count"]
     assert_nil p1["submission_state"]
   end
+
+  def test_intigriti_uses_researcher_api_with_pat_and_maps_fields
+    prev = ENV["INTIGRITI_PAT"]
+    ENV["INTIGRITI_PAT"] = "test-pat"
+    list_url = "https://api.intigriti.com/external/researcher/v1/programs?limit=500&offset=0"
+    list_payload = {
+      "maxCount" => 4,
+      "records" => [
+        {
+          "id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "handle" => "Acme-App",
+          "name" => "Acme App",
+          "minBounty" => { "value" => 100, "currency" => "EUR" },
+          "maxBounty" => { "value" => 1000.0, "currency" => "EUR" },
+          "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/acme/Acme-App/detail" }
+        },
+        {
+          "id" => "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "handle" => "invite",
+          "name" => "Invite Only",
+          "confidentialityLevel" => { "id" => 1, "value" => "Invite only" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/acme/invite/detail" }
+        },
+        {
+          "id" => "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          "handle" => "beta",
+          "name" => "Beta Prog",
+          "minBounty" => { "value" => 0, "currency" => "USD" },
+          "maxBounty" => { "value" => 0, "currency" => "USD" },
+          "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://www.intigriti.com/programs/beta-org/beta/detail" }
+        },
+        {
+          "id" => "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          "handle" => "tac",
+          "name" => "TAC Prog",
+          "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/acme/tac/detail" }
+        }
+      ]
+    }.to_json
+    detail_payloads = {
+      "https://api.intigriti.com/external/researcher/v1/programs/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" => {
+        "domains" => {
+          "id" => "v1", "createdAt" => 1,
+          "content" => [
+            {
+              "id" => "d1", "type" => { "id" => 1, "value" => "URL" },
+              "endpoint" => "web.acme.de", "tier" => { "id" => 2, "value" => "Tier 2" },
+              "description" => "", "requiredSkills" => []
+            },
+            {
+              "id" => "d2", "type" => { "id" => 1, "value" => "URL" },
+              "endpoint" => "legacy.acme.gov.uk", "tier" => { "id" => 5, "value" => "Out of scope" },
+              "description" => "", "requiredSkills" => []
+            }
+          ]
+        },
+        "rulesOfEngagement" => {
+          "id" => "r1", "createdAt" => 1,
+          "content" => {
+            "description" => "", "testingRequirements" => {},
+            "safeHarbour" => true
+          }
+        }
+      }.to_json,
+      "https://api.intigriti.com/external/researcher/v1/programs/cccccccc-cccc-4ccc-8ccc-cccccccccccc" => {
+        "domains" => { "id" => "v2", "createdAt" => 2, "content" => [] },
+        "rulesOfEngagement" => nil
+      }.to_json
+    }
+    auth_headers = []
+    stub_http = Object.new
+    stub_http.define_singleton_method(:post_json) do |_url, _payload, headers: {}|
+      body = {
+        "results" => [
+          {
+            "hits" => [
+              {
+                "programId" => "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                "tacRequired" => true,
+                "twoFactorRequired" => false
+              }
+            ]
+          }
+        ]
+      }.to_json
+      VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+    end
+    stub_http.define_singleton_method(:get) do |url, headers: {}|
+      auth_headers << headers["Authorization"]
+      body = if url == list_url
+               list_payload
+             else
+               detail_payloads.fetch(url)
+             end
+      VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+    end
+
+    ig = VdpAtlasScraper::Platforms::Intigriti.new(http: stub_http)
+    programs = ig.scrape
+    assert_equal 2, programs.length
+    assert_equal [], ig.failed_ids
+    assert_equal ["Bearer test-pat", "Bearer test-pat", "Bearer test-pat"], auth_headers
+
+    p1 = programs.find { |p| p["id"] == "ig-acme-acme-app" }
+    refute_nil p1
+    assert_equal "Acme App", p1["name"]
+    assert_equal "https://www.intigriti.com/programs/acme/Acme-App/detail", p1["program_url"]
+    assert_equal "DE", p1["country_code"]
+    assert_equal "unknown", p1["org_type"]
+    assert_equal true, p1["offers_bounties"]
+    assert_equal 100, p1["reward_min"]
+    assert_equal 1000, p1["reward_max"]
+    assert_equal "EUR", p1["reward_currency"]
+    assert_equal "stated", p1["safe_harbor"]
+    assert_equal 1, p1["scope_in_count"]
+    assert_equal 1, p1["scope_out_count"]
+
+    p2 = programs.find { |p| p["id"] == "ig-beta-org-beta" }
+    refute_nil p2
+    assert_equal "unknown", p2["safe_harbor"]
+    assert_equal false, p2["offers_bounties"]
+    assert_nil p2["reward_max"]
+    assert_equal 0, p2["scope_in_count"]
+  ensure
+    ENV["INTIGRITI_PAT"] = prev
+  end
+
+  def test_intigriti_falls_back_to_legacy_when_researcher_api_list_fails
+    prev = ENV["INTIGRITI_PAT"]
+    ENV["INTIGRITI_PAT"] = "expired-pat"
+    calls = []
+    stub_http = Object.new
+    stub_http.define_singleton_method(:get) do |url, headers: {}|
+      calls << url
+      VdpAtlasScraper::HttpClient::Response.new(401, "", {})
+    end
+    stub_http.define_singleton_method(:post_json) do |url, _payload, headers: {}|
+      calls << url
+      body = {
+        "results" => [
+          {
+            "hits" => [
+              {
+                "companyHandle" => "acme", "handle" => "prog", "name" => "Legacy Prog",
+                "status" => 3, "confidentialityLevel" => 4,
+                "tacRequired" => false, "twoFactorRequired" => false,
+                "minBounty" => { "value" => 50, "currency" => "USD" },
+                "maxBounty" => { "value" => 500, "currency" => "USD" }
+              }
+            ]
+          }
+        ]
+      }.to_json
+      VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+    end
+    stub_http.define_singleton_method(:get_json) do |url, headers: {}|
+      calls << url
+      {
+        "assetsCollection" => [
+          {
+            "createdAt" => 1,
+            "content" => {
+              "assetsAndGroups" => [
+                { "name" => "portal.acme.co.id", "typeId" => 1, "bountyTierId" => 2 }
+              ]
+            }
+          }
+        ]
+      }
+    end
+
+    ig = VdpAtlasScraper::Platforms::Intigriti.new(http: stub_http)
+    programs = ig.scrape
+    assert_equal 1, programs.length
+    assert_equal [], ig.failed_ids
+    assert_includes calls, "https://api.intigriti.com/external/researcher/v1/programs?limit=500&offset=0"
+    assert_includes calls, "https://app.intigriti.com/api/core/public/programs/acme/prog"
+    assert_equal "ig-acme-prog", programs[0]["id"]
+    assert_equal "ID", programs[0]["country_code"]
+    assert_equal "unknown", programs[0]["safe_harbor"]
+    assert_equal 1, programs[0]["scope_in_count"]
+  ensure
+    ENV["INTIGRITI_PAT"] = prev
+  end
+
+  def test_intigriti_falls_back_per_program_then_records_failed_id
+    prev = ENV["INTIGRITI_PAT"]
+    ENV["INTIGRITI_PAT"] = "test-pat"
+    list_url = "https://api.intigriti.com/external/researcher/v1/programs?limit=500&offset=0"
+    list_payload = {
+      "maxCount" => 2,
+      "records" => [
+        {
+          "id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "handle" => "ok", "name" => "OK Prog",
+          "minBounty" => { "value" => 100, "currency" => "USD" },
+          "maxBounty" => { "value" => 1000, "currency" => "USD" },
+          "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://www.intigriti.com/programs/acme/ok/detail" }
+        },
+        {
+          "id" => "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          "handle" => "bad", "name" => "Bad Prog",
+          "minBounty" => { "value" => 0, "currency" => "USD" },
+          "maxBounty" => { "value" => 0, "currency" => "USD" },
+          "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+          "status" => { "id" => 3, "value" => "Open" },
+          "webLinks" => { "detail" => "https://www.intigriti.com/programs/acme/bad/detail" }
+        }
+      ]
+    }.to_json
+    stub_http = Object.new
+    stub_http.define_singleton_method(:post_json) do |_url, _payload, headers: {}|
+      VdpAtlasScraper::HttpClient::Response.new(200, { "results" => [{ "hits" => [] }] }.to_json, {})
+    end
+    stub_http.define_singleton_method(:get) do |url, headers: {}|
+      if url == list_url
+        VdpAtlasScraper::HttpClient::Response.new(200, list_payload, {})
+      else
+        VdpAtlasScraper::HttpClient::Response.new(403, "Forbidden", {})
+      end
+    end
+    stub_http.define_singleton_method(:get_json) do |url, headers: {}|
+      if url.end_with?("/acme/ok")
+        {
+          "assetsCollection" => [
+            {
+              "createdAt" => 1,
+              "content" => {
+                "assetsAndGroups" => [
+                  { "name" => "portal.acme.co.id", "typeId" => 1, "bountyTierId" => 2 }
+                ]
+              }
+            }
+          ]
+        }
+      else
+        raise "GET #{url}: status 403"
+      end
+    end
+
+    ig = VdpAtlasScraper::Platforms::Intigriti.new(http: stub_http)
+    programs = ig.scrape
+    assert_equal 1, programs.length
+    assert_equal ["ig-acme-bad"], ig.failed_ids
+    p1 = programs[0]
+    assert_equal "ig-acme-ok", p1["id"]
+    assert_equal "unknown", p1["safe_harbor"]
+    assert_equal 100, p1["reward_min"]
+    assert_equal 1000, p1["reward_max"]
+    assert_equal 1, p1["scope_in_count"]
+  ensure
+    ENV["INTIGRITI_PAT"] = prev
+  end
+
+  def test_intigriti_researcher_api_paginates_with_short_page
+    prev = ENV["INTIGRITI_PAT"]
+    ENV["INTIGRITI_PAT"] = "test-pat"
+    list_url = "https://api.intigriti.com/external/researcher/v1/programs?limit=500&offset="
+    records = (1..3).map do |i|
+      {
+        "id" => format("aaaaaaaa-aaaa-4aaa-8aaa-%012d", i),
+        "handle" => "prog#{i}",
+        "name" => "Prog #{i}",
+        "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+        "status" => { "id" => 3, "value" => "Open" },
+        "webLinks" => { "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/acme/prog#{i}/detail" }
+      }
+    end
+    pages = {
+      "#{list_url}0" => { "maxCount" => 3, "records" => records[0, 2] }.to_json,
+      "#{list_url}2" => { "maxCount" => 3, "records" => records[2, 1] }.to_json
+    }
+    requested = []
+    stub_http = Object.new
+    stub_http.define_singleton_method(:post_json) do |_url, _payload, headers: {}|
+      VdpAtlasScraper::HttpClient::Response.new(200, { "results" => [{ "hits" => [] }] }.to_json, {})
+    end
+    stub_http.define_singleton_method(:get) do |url, headers: {}|
+      requested << url
+      body = if pages.key?(url)
+               pages[url]
+             else
+               { "domains" => { "content" => [] }, "rulesOfEngagement" => nil }.to_json
+             end
+      VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+    end
+
+    ig = VdpAtlasScraper::Platforms::Intigriti.new(http: stub_http)
+    programs = ig.scrape
+    assert_equal 3, programs.length
+    assert_equal [], ig.failed_ids
+    assert_includes requested, "#{list_url}0"
+    assert_includes requested, "#{list_url}2"
+  ensure
+    ENV["INTIGRITI_PAT"] = prev
+  end
+
+  def test_intigriti_retries_with_basic_auth_on_bearer_401
+    prev = ENV["INTIGRITI_PAT"]
+    ENV["INTIGRITI_PAT"] = "test-pat"
+    list_url = "https://api.intigriti.com/external/researcher/v1/programs?limit=500&offset=0"
+    record = {
+      "id" => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "handle" => "ok",
+      "name" => "OK Prog",
+      "confidentialityLevel" => { "id" => 4, "value" => "Public" },
+      "status" => { "id" => 3, "value" => "Open" },
+      "webLinks" => { "detail" => "https://www.intigriti.com/programs/acme/ok/detail" }
+    }
+    auth_headers = []
+    stub_http = Object.new
+    stub_http.define_singleton_method(:post_json) do |_url, _payload, headers: {}|
+      VdpAtlasScraper::HttpClient::Response.new(200, { "results" => [{ "hits" => [] }] }.to_json, {})
+    end
+    stub_http.define_singleton_method(:get) do |url, headers: {}|
+      auth_headers << headers["Authorization"]
+      body = if url == list_url
+               if headers["Authorization"] == "Bearer test-pat"
+                 nil
+               else
+                 { "maxCount" => 1, "records" => [record] }.to_json
+               end
+             else
+               { "domains" => { "content" => [] }, "rulesOfEngagement" => nil }.to_json
+             end
+      if url == list_url && body.nil?
+        VdpAtlasScraper::HttpClient::Response.new(401, "", {})
+      else
+        VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+      end
+    end
+
+    ig = VdpAtlasScraper::Platforms::Intigriti.new(http: stub_http)
+    programs = ig.scrape
+    basic = "Basic #{["test-pat:test-pat"].pack('m0')}"
+    assert_equal 1, programs.length
+    assert_equal [], ig.failed_ids
+    assert_equal ["Bearer test-pat", basic, basic], auth_headers
+  ensure
+    ENV["INTIGRITI_PAT"] = prev
+  end
+
+  def test_intigriti_parses_company_handle_from_redirect_links
+    ig = VdpAtlasScraper::Platforms::Intigriti.new
+    assert_equal(
+      "uz leuven",
+      ig.send(:api_company_handle, {
+        "webLinks" => {
+          "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/uz leuven/ehealthhub%26meta-hubvznkul/detail"
+        }
+      })
+    )
+    assert_equal(
+      "nestlé",
+      ig.send(:api_company_handle, {
+        "webLinks" => {
+          "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/nestlé/nestl%c3%a9vdp/detail"
+        }
+      })
+    )
+    assert_equal(
+      "encoded-org",
+      ig.send(:api_company_handle, {
+        "webLinks" => {
+          "detail" => "https://app.intigriti.com/auth/dashboard?redirect=%2Fprograms%2Fencoded-org%2Fprog%2Fdetail"
+        }
+      })
+    )
+    assert_equal(
+      "acme+co",
+      ig.send(:api_company_handle, {
+        "webLinks" => {
+          "detail" => "https://app.intigriti.com/auth/dashboard?redirect=/programs/acme+co/prog/detail"
+        }
+      })
+    )
+  end
 end

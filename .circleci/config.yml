@@ -32,7 +32,8 @@ jobs:
               ruby -c "$file" || exit 1
             done
             bundle exec ruby -Ilib:test test/test_scraper_regressions.rb
-            python3 -m unittest discover -s test -p 'test_*.py' -v
+            git clone --depth 1 https://github.com/alfa-reza/vdp-atlas.git /tmp/vdp-atlas
+            ATLAS_REPO_DIR=/tmp/vdp-atlas python3 -m unittest discover -s test -p 'test_*.py' -v
 
   platform-sync:
     docker:

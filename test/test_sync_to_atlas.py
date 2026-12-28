@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -29,6 +30,23 @@ def make_prog(pid: str, offers_bounties: bool = False, url: str = "https://examp
         "submission_state": "open",
         "managed": False,
     }
+
+
+def atlas_repo_dir() -> pathlib.Path | None:
+    """Locate a vdp-atlas checkout for cross-repository candidate validation.
+
+    CI clones vdp-atlas and sets ATLAS_REPO_DIR; local runs may use a sibling
+    checkout named vdp-atlas next to this repository.
+    """
+    candidates = []
+    env_dir = os.environ.get("ATLAS_REPO_DIR")
+    if env_dir:
+        candidates.append(pathlib.Path(env_dir))
+    candidates.append(pathlib.Path(__file__).resolve().parents[2] / "vdp-atlas")
+    for candidate in candidates:
+        if (candidate / "scripts" / "validate_platforms.py").is_file():
+            return candidate
+    return None
 
 
 class TestSyncToAtlas(unittest.TestCase):
@@ -272,9 +290,9 @@ class TestSyncToAtlas(unittest.TestCase):
             self.assertTrue(any("sha256 mismatch" in s for s in skipped_guard))
 
     def test_invalid_platform_isolated_from_valid_platforms(self):
-        atlas_repo = pathlib.Path("/home/ubuntu/Project/atlas-vdp")
-        if not (atlas_repo / "scripts" / "validate_platforms.py").is_file():
-            self.skipTest("atlas-vdp sibling repo not present")
+        atlas_repo = atlas_repo_dir()
+        if atlas_repo is None:
+            self.skipTest("vdp-atlas checkout not present (set ATLAS_REPO_DIR)")
 
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -564,8 +582,7 @@ class TestSyncToAtlas(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            atlas_repo = pathlib.Path(__file__).resolve().parent.parent.parent / "vdp-atlas"
-            repo_dir = atlas_repo if (atlas_repo / "scripts" / "validate_platforms.py").is_file() else None
+            repo_dir = atlas_repo_dir()
             updated, unchanged, skipped = sync_to_atlas.sync_staged_files(staged, dest, repo_dir=repo_dir)
             self.assertEqual(["bugcrowd: 2"], updated)
             self.assertEqual([], unchanged)

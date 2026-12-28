@@ -125,12 +125,16 @@ def merge_preserved_scopes(
     return dict(sorted(merged.items()))
 
 
+EXTERNAL_PLATFORMS = {"hackerone-external"}
+
+
 def validate_staged_metadata(
     src: pathlib.Path,
     raw_bytes: bytes,
     new_doc: object,
     meta_path: pathlib.Path,
     scopes_raw_bytes: bytes | None = None,
+    new_scopes_doc: dict | None = None,
 ) -> tuple[dict | None, str | None]:
     if not isinstance(new_doc, dict):
         return None, "invalid JSON payload"
@@ -144,6 +148,9 @@ def validate_staged_metadata(
         return None, "metadata must be an object"
     if meta.get("platform") != src.stem or new_doc.get("platform") != src.stem:
         return None, "metadata platform mismatch"
+    doc_sv = new_doc.get("schema_version", 1)
+    if "schema_version" in meta and meta["schema_version"] != doc_sv:
+        return None, f"metadata schema_version mismatch ({meta['schema_version']!r} != {doc_sv!r})"
     if meta.get("status") not in VALID_META_STATUSES:
         return None, f"unrecognized metadata status: {meta.get('status')!r}"
     if meta.get("limited") is True:
@@ -152,12 +159,24 @@ def validate_staged_metadata(
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if meta["sha256"] != actual_sha:
             return None, "metadata sha256 mismatch"
-    if "scopes_sha256" in meta:
-        if scopes_raw_bytes is None:
-            return None, "missing staged scope sidecar"
-        actual_scopes_sha = hashlib.sha256(scopes_raw_bytes).hexdigest()
-        if meta["scopes_sha256"] != actual_scopes_sha:
-            return None, "metadata scopes_sha256 mismatch"
+    expects_sidecar = (
+        meta.get("has_scope_sidecar") is True
+        or "scopes_sha256" in meta
+        or (doc_sv >= 2 and src.stem not in EXTERNAL_PLATFORMS)
+    )
+    if expects_sidecar and (scopes_raw_bytes is None or new_scopes_doc is None):
+        return None, "missing staged scope sidecar"
+    if scopes_raw_bytes is not None and new_scopes_doc is not None:
+        if "scopes_sha256" in meta:
+            actual_scopes_sha = hashlib.sha256(scopes_raw_bytes).hexdigest()
+            if meta["scopes_sha256"] != actual_scopes_sha:
+                return None, "metadata scopes_sha256 mismatch"
+        if new_scopes_doc.get("platform") != src.stem:
+            return None, "sidecar platform mismatch"
+        if new_scopes_doc.get("synced_at") != new_doc.get("synced_at"):
+            return None, "sidecar synced_at mismatch"
+        if new_scopes_doc.get("schema_version") != doc_sv:
+            return None, "sidecar schema_version mismatch"
     if "program_count" in meta and meta["program_count"] != len(new_doc.get("programs", [])):
         return None, "metadata program_count mismatch"
     if "synced_at" in meta and meta["synced_at"] != new_doc.get("synced_at"):
@@ -239,7 +258,14 @@ def sync_staged_files(
                 continue
 
         meta_path = src.with_suffix(".meta.json")
-        meta, meta_err = validate_staged_metadata(src, raw_bytes, new_doc, meta_path, scopes_raw_bytes=scopes_raw_bytes)
+        meta, meta_err = validate_staged_metadata(
+            src,
+            raw_bytes,
+            new_doc,
+            meta_path,
+            scopes_raw_bytes=scopes_raw_bytes,
+            new_scopes_doc=new_scopes_doc,
+        )
         if meta_err or meta is None:
             skipped_guard.append(f"{src.stem} ({meta_err})")
             continue
@@ -283,7 +309,7 @@ def sync_staged_files(
                 continue
 
             scopes_unchanged = (
-                (new_scopes_doc is None and old_scopes_map is None)
+                (new_scopes_doc is None and not dst_scopes.is_file())
                 or (new_scopes_doc is not None and old_scopes_map == new_scopes_doc["scopes"])
             )
             if new_progs == old_progs and old_sv == new_sv and scopes_unchanged:
@@ -303,6 +329,8 @@ def sync_staged_files(
         if new_scopes_doc is not None:
             dst_scopes.parent.mkdir(parents=True, exist_ok=True)
             dst_scopes.write_text(json.dumps(new_scopes_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        elif dst_scopes.is_file():
+            dst_scopes.unlink()
         updated.append(f"{src.stem}: {len(new_progs)}")
 
     # Retire legacy monolithic hackerone.json once hackerone-hosted.json is in place.

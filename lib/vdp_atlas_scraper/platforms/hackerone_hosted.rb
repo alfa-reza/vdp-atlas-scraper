@@ -97,7 +97,7 @@ module VdpAtlasScraper
           domains = in_scope.map { |a| a["target"] }
           r_min, r_max, r_curr = extract_rewards(t)
           program_url = normalize_http_url(t["url"]) || "https://hackerone.com/#{handle}"
-          @scopes_by_id[pid] = { "in_scope" => in_scope, "out_of_scope" => out_scope }
+          Model.record_scope(@scopes_by_id, pid, in_scope, out_scope, has_reward_max: !r_max.nil?)
 
           programs << Model.program(
             id: pid,

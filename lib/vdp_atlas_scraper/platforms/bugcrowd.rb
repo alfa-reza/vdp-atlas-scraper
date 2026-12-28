@@ -188,7 +188,14 @@ module VdpAtlasScraper
           in_scope = group["inScope"] ? true : false
           if in_scope
             r_min, r_max, tiers = reward_range_details_of(group)
-            reward_ranges << { "group_index" => gidx, "tiers" => tiers } unless tiers.empty?
+            unless tiers.empty?
+              raw_gname = group["name"].to_s.strip
+              reward_ranges << {
+                "group_index" => gidx,
+                "group_name" => raw_gname.empty? ? nil : raw_gname,
+                "tiers" => tiers
+              }
+            end
             if r_min
               reward_min = r_min if reward_min.nil? || r_min < reward_min
               offers = true if r_min.positive?
@@ -220,7 +227,7 @@ module VdpAtlasScraper
         scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
         pid = Model.slugify("bc-#{slug}")
         @scopes_by_id ||= {}
-        @scopes_by_id[pid] = { "in_scope" => scope_in, "out_of_scope" => scope_out }
+        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
         Model.program(
           id: "bc-#{slug}",

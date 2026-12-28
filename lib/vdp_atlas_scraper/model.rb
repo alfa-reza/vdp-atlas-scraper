@@ -1,8 +1,9 @@
 # frozen_string_literal: true
 
 module VdpAtlasScraper
-  # Normalized platform program record matching VDP Atlas
-  # schema/platforms.schema.json (v1) and schema/platforms/<platform>.schema.json (v2).
+  # Normalized platform program record matching VDP Atlas compact schema
+  # (schema/platforms.schema.json) and per-platform schemas
+  # (schema/platforms/<platform>.schema.json).
   module Model
     FIELDS = %w[
       id platform name program_url website country_code country_basis org_type
@@ -47,8 +48,8 @@ module VdpAtlasScraper
       record
     end
 
-    # Minimal v2 external directory reference record (e.g. hackerone-external)
-    # without the 9 dead hosted-only fields.
+    # Minimal external directory reference record (e.g. hackerone-external)
+    # omitting hosted-only fields that are always null or constant.
     def self.external_program(platform_data:, **attrs)
       record = {}
       EXTERNAL_FIELDS.each { |f| record[f] = attrs[f.to_sym] }
@@ -65,6 +66,32 @@ module VdpAtlasScraper
       out = { "target" => target, "type" => type }
       extra.each { |k, v| out[k.to_s] = v }
       out
+    end
+
+    # Records scope assets for a slugified program id using the same duplicate
+    # tie-breaker as bin/vdp-atlas-scraper (prefer more total scope assets,
+    # then presence of reward_max) so programs and sidecars never desync.
+    def self.record_scope(scopes_by_id, pid, in_scope, out_scope, has_reward_max: false)
+      norm_id = slugify(pid)
+      new_rank = [in_scope.length + out_scope.length, has_reward_max ? 1 : 0]
+      existing = scopes_by_id[norm_id]
+      if existing
+        old_rank = [existing["in_scope"].length + existing["out_of_scope"].length, existing["_has_reward_max"] ? 1 : 0]
+        return if (new_rank <=> old_rank) <= 0
+      end
+      scopes_by_id[norm_id] = {
+        "in_scope" => in_scope,
+        "out_of_scope" => out_scope,
+        "_has_reward_max" => !!has_reward_max
+      }
+    end
+
+    # Strips internal ranking metadata before serializing a scope sidecar entry.
+    def self.clean_scope_entry(entry)
+      {
+        "in_scope" => entry["in_scope"],
+        "out_of_scope" => entry["out_of_scope"]
+      }
     end
 
     # Normalize an ID to lowercase slug form [a-z0-9-].

@@ -415,6 +415,75 @@ class TestSyncToAtlas(unittest.TestCase):
             self.assertEqual("failed.example", synced_scopes["ig-failed"]["in_scope"][0]["target"])
             self.assertEqual("keep-v2.example", synced_scopes["ig-keep"]["in_scope"][0]["target"])
 
+    def test_stale_sidecar_and_metadata_mismatches_handled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = pathlib.Path(tmp) / "staged"
+            dest = pathlib.Path(tmp) / "dest"
+            staged.mkdir(parents=True)
+            (dest / "scopes").mkdir(parents=True)
+
+            old_prog = make_prog("ig-old")
+            (dest / "intigriti.json").write_text(
+                json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-10", "programs": [old_prog]}),
+                encoding="utf-8",
+            )
+            (dest / "scopes" / "intigriti.json").write_text(
+                json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-10", "scopes": {"ig-old": {"in_scope": [], "out_of_scope": []}}}),
+                encoding="utf-8",
+            )
+
+            # 1. Per-platform hosted update without staged sidecar is rejected (stale sidecar not left behind with new programs)
+            new_prog = make_prog("ig-new")
+            prog_bytes = (json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-11", "programs": [new_prog]}) + "\n").encode("utf-8")
+            (staged / "intigriti.json").write_bytes(prog_bytes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({"platform": "intigriti", "schema_version": 2, "status": "complete", "synced_at": "2026-12-11", "program_count": 1, "sha256": hashlib.sha256(prog_bytes).hexdigest(), "failed_ids": []}),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertTrue(any("missing staged scope sidecar" in s for s in skipped), skipped)
+
+            # 2. Metadata schema_version mismatch with program file is rejected
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({"platform": "intigriti", "schema_version": 1, "status": "complete", "synced_at": "2026-12-11", "program_count": 1, "sha256": hashlib.sha256(prog_bytes).hexdigest(), "failed_ids": []}),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertTrue(any("metadata schema_version mismatch" in s for s in skipped), skipped)
+
+            # 3. Sidecar synced_at mismatch with program file is rejected
+            (staged / "scopes").mkdir(parents=True, exist_ok=True)
+            bad_scopes = (json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-09", "scopes": {}}) + "\n").encode("utf-8")
+            (staged / "scopes" / "intigriti.json").write_bytes(bad_scopes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({
+                    "platform": "intigriti", "schema_version": 2, "has_scope_sidecar": True,
+                    "status": "complete", "synced_at": "2026-12-11", "program_count": 1,
+                    "sha256": hashlib.sha256(prog_bytes).hexdigest(),
+                    "scopes_sha256": hashlib.sha256(bad_scopes).hexdigest(),
+                    "failed_ids": [],
+                }),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertTrue(any("sidecar synced_at mismatch" in s for s in skipped), skipped)
+
+            # 4. Reverting to compact schema (no sidecar) removes stale destination sidecar in the same step
+            (staged / "scopes" / "intigriti.json").unlink()
+            compact_bytes = (json.dumps({"platform": "intigriti", "synced_at": "2026-12-11", "programs": [new_prog]}) + "\n").encode("utf-8")
+            (staged / "intigriti.json").write_bytes(compact_bytes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({"platform": "intigriti", "schema_version": 1, "has_scope_sidecar": False, "status": "complete", "synced_at": "2026-12-11", "program_count": 1, "sha256": hashlib.sha256(compact_bytes).hexdigest(), "failed_ids": []}),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual(["intigriti: 1"], updated)
+            self.assertEqual([], skipped)
+            self.assertFalse((dest / "scopes" / "intigriti.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,7 +93,7 @@ module VdpAtlasScraper
             scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
 
             pid = Model.slugify("ywh-#{slug}")
-            @scopes_by_id[pid] = { "in_scope" => scope_in, "out_of_scope" => scope_out }
+            Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
             program = Model.program(
               id: "ywh-#{slug}",
@@ -114,8 +114,7 @@ module VdpAtlasScraper
               submission_state: submission_state,
               managed: item["managed"],
               platform_data: {
-                "slug" => slug,
-                "disabled" => false
+                "slug" => slug
               }
             )
 

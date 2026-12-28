@@ -1485,7 +1485,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal({}, bc.scopes_by_id)
   end
 
-  def test_wave1_v2_platform_data_and_scopes
+  def test_initial_per_platform_data_and_scopes
     # 1. HackerOne Hosted: bounty_table + eligible_for_bounty in scopes_by_id
     h1_http = Object.new
     h1_http.define_singleton_method(:get) do |_url, **_kw|
@@ -1551,7 +1551,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal [{ "target" => "app.example.com", "type" => "url", "eligible_for_bounty" => true }], h1.scopes_by_id["h1-hosted-42"]["in_scope"]
     assert_equal [{ "target" => "docs.example.com", "type" => "url", "eligible_for_bounty" => false }], h1.scopes_by_id["h1-hosted-42"]["out_of_scope"]
 
-    # 2. Intigriti: platform_data + bounty_tier in scopes_by_id
+    # 2. Intigriti: platform_data (ISO-8601 UTC scope_updated_at) + bounty_tier in scopes_by_id
     ig = VdpAtlasScraper::Platforms::Intigriti.new
     hit = {
       "programId" => "prog-uuid-1",
@@ -1585,11 +1585,11 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "open", ig_prog.dig("platform_data", "status")
     assert_equal "public", ig_prog.dig("platform_data", "confidentiality_level")
     assert_equal false, ig_prog.dig("platform_data", "tac_required")
-    assert_equal 1700000000, ig_prog.dig("platform_data", "scope_updated_at")
+    assert_equal "2023-11-14T22:13:20Z", ig_prog.dig("platform_data", "scope_updated_at")
     assert_equal [{ "target" => "app.acme.eu", "type" => "url", "bounty_tier" => "Tier 1" }], ig.scopes_by_id["ig-acme-web"]["in_scope"]
     assert_equal [{ "target" => "staging.acme.eu", "type" => "url", "bounty_tier" => "Out of scope" }], ig.scopes_by_id["ig-acme-web"]["out_of_scope"]
 
-    # 3. YesWeHack: platform_data + scopes_by_id
+    # 3. YesWeHack: platform_data (no constant disabled field) + scopes_by_id
     ywh = VdpAtlasScraper::Platforms::YesWeHack.new
     ywh_responses = {
       "https://api.yeswehack.com/programs?page=1" => [
@@ -1611,8 +1611,23 @@ class TestScraperRegressions < Minitest::Test
     ywh.define_singleton_method(:fetch) { |url| ywh_responses.fetch(url) }
     ywh_progs = ywh.scrape
     assert_equal 2, VdpAtlasScraper::Platforms::YesWeHack.schema_version
-    assert_equal({ "slug" => "acme-ywh", "disabled" => false }, ywh_progs[0]["platform_data"])
+    assert_equal({ "slug" => "acme-ywh" }, ywh_progs[0]["platform_data"])
     assert_equal [{ "target" => "api.acme.fr", "type" => "api" }], ywh.scopes_by_id["ywh-acme-ywh"]["in_scope"]
     assert_equal [{ "target" => "blog.acme.fr", "type" => "other" }], ywh.scopes_by_id["ywh-acme-ywh"]["out_of_scope"]
+
+    # 4. Duplicate scope selection keeps the richer record's scope entry
+    scopes_map = {}
+    VdpAtlasScraper::Model.record_scope(
+      scopes_map, "dup-prog",
+      [{ "target" => "a.example", "type" => "web" }, { "target" => "b.example", "type" => "web" }],
+      [], has_reward_max: true
+    )
+    VdpAtlasScraper::Model.record_scope(
+      scopes_map, "dup-prog",
+      [{ "target" => "only-one.example", "type" => "web" }],
+      [], has_reward_max: false
+    )
+    assert_equal 2, scopes_map["dup-prog"]["in_scope"].length
+    assert_equal({ "in_scope" => [{ "target" => "a.example", "type" => "web" }, { "target" => "b.example", "type" => "web" }], "out_of_scope" => [] }, VdpAtlasScraper::Model.clean_scope_entry(scopes_map["dup-prog"]))
   end
 end

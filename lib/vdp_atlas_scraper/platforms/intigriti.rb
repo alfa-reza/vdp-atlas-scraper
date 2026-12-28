@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "time"
 require "uri"
 
 module VdpAtlasScraper
@@ -171,7 +172,7 @@ module VdpAtlasScraper
         handle = h["handle"].to_s.strip
         pid = Model.slugify("ig-#{company_handle.downcase}-#{handle.downcase}")
         @scopes_by_id ||= {}
-        @scopes_by_id[pid] = { "in_scope" => scope_in, "out_of_scope" => scope_out }
+        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
         native_id = (h["programId"] || h["id"]).to_s.strip
         native_id = nil if native_id.empty?
@@ -183,8 +184,7 @@ module VdpAtlasScraper
         tfa_req = [true, false].include?(h["twoFactorRequired"]) ? h["twoFactorRequired"] : nil
         min_cur = min_bounty.is_a?(Hash) ? min_bounty["currency"].to_s.strip : ""
         min_cur = nil if min_cur.empty?
-        scope_updated_at = latest["createdAt"]
-        scope_updated_at = nil unless scope_updated_at.is_a?(Integer) || (scope_updated_at.is_a?(String) && !scope_updated_at.strip.empty?)
+        scope_updated_at = normalize_iso_utc(latest["createdAt"])
 
         Model.program(
           id: "ig-#{h['companyHandle'].to_s.downcase}-#{h['handle'].to_s.downcase}",
@@ -216,6 +216,19 @@ module VdpAtlasScraper
             "scope_updated_at" => scope_updated_at
           }
         )
+      end
+
+      def normalize_iso_utc(val)
+        return nil if val.nil?
+        return Time.at(val).utc.strftime("%Y-%m-%dT%H:%M:%SZ") if val.is_a?(Integer)
+
+        str = val.to_s.strip
+        return nil if str.empty?
+        return Time.at(str.to_i).utc.strftime("%Y-%m-%dT%H:%M:%SZ") if str.match?(/\A\d+\z/)
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
       end
 
       def map_asset(a, bounty_tier: nil)

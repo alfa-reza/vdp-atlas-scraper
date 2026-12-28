@@ -149,8 +149,12 @@ def validate_staged_metadata(
     if meta.get("platform") != src.stem or new_doc.get("platform") != src.stem:
         return None, "metadata platform mismatch"
     doc_sv = new_doc.get("schema_version", 1)
-    if "schema_version" in meta and meta["schema_version"] != doc_sv:
-        return None, f"metadata schema_version mismatch ({meta['schema_version']!r} != {doc_sv!r})"
+    if type(doc_sv) is not int or doc_sv < 1:
+        return None, f"invalid schema_version: {doc_sv!r}"
+    if "schema_version" in meta:
+        meta_sv = meta["schema_version"]
+        if type(meta_sv) is not int or meta_sv != doc_sv:
+            return None, f"metadata schema_version mismatch ({meta_sv!r} != {doc_sv!r})"
     if meta.get("status") not in VALID_META_STATUSES:
         return None, f"unrecognized metadata status: {meta.get('status')!r}"
     if meta.get("limited") is True:
@@ -291,17 +295,24 @@ def sync_staged_files(
             old_progs = old_doc.get("programs", []) if isinstance(old_doc, dict) else old_doc
             old_sv = old_doc.get("schema_version", 1) if isinstance(old_doc, dict) else 1
             new_sv = new_doc.get("schema_version", 1)
+            same_schema = old_sv == new_sv
             if meta.get("failed_ids") or meta.get("enrichment_skipped"):
-                new_progs = merge_preserved_records(new_doc, old_progs, meta)
-                new_doc["programs"] = new_progs
+                if same_schema:
+                    new_progs = merge_preserved_records(new_doc, old_progs, meta)
+                    new_doc["programs"] = new_progs
+                else:
+                    print(
+                        f"{src.stem}: schema transition ({old_sv} -> {new_sv}); "
+                        "skipping prior-record preservation so incompatible records are not mixed."
+                    )
 
             if new_scopes_doc is not None:
                 final_ids = {p.get("id") for p in new_progs if isinstance(p, dict) and p.get("id")}
                 new_scopes_doc["scopes"] = merge_preserved_scopes(
                     new_scopes_doc["scopes"],
-                    old_scopes_map or {},
+                    (old_scopes_map or {}) if same_schema else {},
                     final_ids,
-                    meta,
+                    meta if same_schema else {},
                 )
 
             if old_progs and (not new_progs or len(new_progs) < len(old_progs) * 0.5):

@@ -1245,7 +1245,7 @@ class TestScraperRegressions < Minitest::Test
       offers_bounties reward_min reward_max reward_currency
       safe_harbor scope_in_count scope_out_count submission_state managed
     ].each do |dead_key|
-      refute p1.key?(dead_key), "hackerone-external v2 should omit #{dead_key}"
+      refute p1.key?(dead_key), "hackerone-external per-platform record should omit #{dead_key}"
     end
     assert_equal "4834", p1.dig("platform_data", "external_program_id")
     assert_equal "a1-telekom-austria-ag", p1.dig("platform_data", "external_program_handle")

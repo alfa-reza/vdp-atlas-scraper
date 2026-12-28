@@ -484,6 +484,147 @@ class TestSyncToAtlas(unittest.TestCase):
             self.assertEqual([], skipped)
             self.assertFalse((dest / "scopes" / "intigriti.json").exists())
 
+    def test_transition_sync_skips_incompatible_preserved_records_and_keeps_bugcrowd_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = pathlib.Path(tmp) / "staged"
+            dest = pathlib.Path(tmp) / "dest"
+            (staged / "scopes").mkdir(parents=True)
+            dest.mkdir(parents=True)
+
+            # Previous compact-schema Bugcrowd file has one full program and one catalog fallback
+            old_full = make_prog("bc-ok")
+            old_full["platform"] = "bugcrowd"
+            old_full["scope_in_count"] = 1
+            old_full["scope_out_count"] = 0
+            old_fallback = make_prog("bc-fallback")
+            old_fallback["platform"] = "bugcrowd"
+            old_fallback["offers_bounties"] = None
+            old_fallback["scope_in_count"] = None
+            old_fallback["scope_out_count"] = None
+            old_fallback["submission_state"] = None
+            (dest / "bugcrowd.json").write_text(
+                json.dumps({"platform": "bugcrowd", "synced_at": "2026-12-10", "programs": [old_fallback, old_full]}),
+                encoding="utf-8",
+            )
+
+            # New per-platform Bugcrowd scrape includes both records (fallback carries platform_data, omitted from sidecar).
+            # failed_ids contains bc-fallback (as Bugcrowd always does) plus a failed program bc-missed absent from new scrape.
+            new_full = dict(old_full)
+            new_full["platform_data"] = {
+                "slug": "ok",
+                "brief_url": "/engagements/ok",
+                "category": "bug_bounty",
+                "catalog_fallback": False,
+                "reward_ranges": [],
+            }
+            new_fallback = dict(old_fallback)
+            new_fallback["platform_data"] = {
+                "slug": "fallback",
+                "brief_url": "/engagements/fallback",
+                "category": "vdp",
+                "catalog_fallback": True,
+                "reward_ranges": [],
+            }
+            prog_bytes = (
+                json.dumps({
+                    "schema_version": 2,
+                    "platform": "bugcrowd",
+                    "synced_at": "2026-12-11",
+                    "programs": [new_fallback, new_full],
+                }, indent=2) + "\n"
+            ).encode("utf-8")
+            scopes_bytes = (
+                json.dumps({
+                    "schema_version": 2,
+                    "platform": "bugcrowd",
+                    "synced_at": "2026-12-11",
+                    "scopes": {
+                        "bc-ok": {
+                            "in_scope": [{"target": "ok.example", "type": "website"}],
+                            "out_of_scope": [],
+                        }
+                    },
+                }, indent=2) + "\n"
+            ).encode("utf-8")
+            (staged / "bugcrowd.json").write_bytes(prog_bytes)
+            (staged / "scopes" / "bugcrowd.json").write_bytes(scopes_bytes)
+            (staged / "bugcrowd.meta.json").write_text(
+                json.dumps({
+                    "platform": "bugcrowd",
+                    "schema_version": 2,
+                    "has_scope_sidecar": True,
+                    "status": "partial",
+                    "limited": False,
+                    "synced_at": "2026-12-11",
+                    "program_count": 2,
+                    "sha256": hashlib.sha256(prog_bytes).hexdigest(),
+                    "scopes_sha256": hashlib.sha256(scopes_bytes).hexdigest(),
+                    "failed_ids": ["bc-fallback", "bc-missed"],
+                }),
+                encoding="utf-8",
+            )
+
+            atlas_repo = pathlib.Path(__file__).resolve().parent.parent.parent / "vdp-atlas"
+            repo_dir = atlas_repo if (atlas_repo / "scripts" / "validate_platforms.py").is_file() else None
+            updated, unchanged, skipped = sync_to_atlas.sync_staged_files(staged, dest, repo_dir=repo_dir)
+            self.assertEqual(["bugcrowd: 2"], updated)
+            self.assertEqual([], unchanged)
+            self.assertEqual([], skipped)
+
+            synced = json.loads((dest / "bugcrowd.json").read_text(encoding="utf-8"))
+            self.assertEqual(2, synced["schema_version"])
+            by_id = {p["id"]: p for p in synced["programs"]}
+            self.assertEqual(["bc-fallback", "bc-ok"], sorted(by_id.keys()))
+            self.assertTrue(by_id["bc-fallback"]["platform_data"]["catalog_fallback"])
+            self.assertIn("platform_data", by_id["bc-ok"])
+
+    def test_non_integer_schema_version_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = pathlib.Path(tmp) / "staged"
+            dest = pathlib.Path(tmp) / "dest"
+            staged.mkdir(parents=True)
+            dest.mkdir(parents=True)
+
+            bad_doc_bytes = (
+                json.dumps({"schema_version": "2", "platform": "intigriti", "synced_at": "2026-12-11", "programs": [make_prog("ig-1")]}) + "\n"
+            ).encode("utf-8")
+            (staged / "intigriti.json").write_bytes(bad_doc_bytes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({
+                    "platform": "intigriti",
+                    "schema_version": "2",
+                    "status": "complete",
+                    "synced_at": "2026-12-11",
+                    "program_count": 1,
+                    "sha256": hashlib.sha256(bad_doc_bytes).hexdigest(),
+                    "failed_ids": [],
+                }),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertTrue(any("invalid schema_version" in s for s in skipped), skipped)
+
+            good_doc_bytes = (
+                json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-11", "programs": [make_prog("ig-1")]}) + "\n"
+            ).encode("utf-8")
+            (staged / "intigriti.json").write_bytes(good_doc_bytes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({
+                    "platform": "intigriti",
+                    "schema_version": True,
+                    "status": "complete",
+                    "synced_at": "2026-12-11",
+                    "program_count": 1,
+                    "sha256": hashlib.sha256(good_doc_bytes).hexdigest(),
+                    "failed_ids": [],
+                }),
+                encoding="utf-8",
+            )
+            updated, _, skipped = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertTrue(any("metadata schema_version mismatch" in s for s in skipped), skipped)
+
 
 if __name__ == "__main__":
     unittest.main()

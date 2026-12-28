@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
 module VdpAtlasScraper
-  # Normalized compact platform program record matching VDP Atlas
-  # schema/platforms.schema.json (data/platforms/<platform>.json).
+  # Normalized platform program record matching VDP Atlas
+  # schema/platforms.schema.json (v1) and schema/platforms/<platform>.schema.json (v2).
   module Model
     FIELDS = %w[
       id platform name program_url website country_code country_basis org_type
@@ -10,9 +10,13 @@ module VdpAtlasScraper
       scope_in_count scope_out_count submission_state managed
     ].freeze
 
+    EXTERNAL_FIELDS = %w[
+      id platform name program_url website country_code country_basis org_type
+    ].freeze
+
     OPTIONAL_FIELDS = %w[policy_url disclosure_url contact_email].freeze
 
-    def self.program(preserve_nil: true, **attrs)
+    def self.program(preserve_nil: true, platform_data: nil, **attrs)
       record = {}
       FIELDS.each { |f| record[f] = attrs[f.to_sym] }
       OPTIONAL_FIELDS.each do |f|
@@ -39,11 +43,28 @@ module VdpAtlasScraper
         v = record[k]
         record[k] = v.to_i if v.is_a?(Float) && v == v.to_i
       end
+      record["platform_data"] = platform_data unless platform_data.nil?
       record
     end
 
-    def self.asset(target, type)
-      { "target" => target, "type" => type }
+    # Minimal v2 external directory reference record (e.g. hackerone-external)
+    # without the 9 dead hosted-only fields.
+    def self.external_program(platform_data:, **attrs)
+      record = {}
+      EXTERNAL_FIELDS.each { |f| record[f] = attrs[f.to_sym] }
+      OPTIONAL_FIELDS.each do |f|
+        val = attrs[f.to_sym]
+        record[f] = val unless val.nil?
+      end
+      record["org_type"] ||= "unknown"
+      record["platform_data"] = platform_data
+      record
+    end
+
+    def self.asset(target, type, **extra)
+      out = { "target" => target, "type" => type }
+      extra.each { |k, v| out[k.to_s] = v }
+      out
     end
 
     # Normalize an ID to lowercase slug form [a-z0-9-].

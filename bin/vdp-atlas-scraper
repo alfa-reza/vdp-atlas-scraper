@@ -46,14 +46,42 @@ scrapers.each do |klass|
     end
   end
   programs.sort_by! { |p| p["id"] }
-  payload = {
-    "platform" => klass.platform_name,
-    "synced_at" => synced_at,
-    "programs" => programs
-  }
+  schema_version = klass.respond_to?(:schema_version) ? klass.schema_version : 1
+  payload = {}
+  payload["schema_version"] = schema_version if schema_version > 1
+  payload["platform"] = klass.platform_name
+  payload["synced_at"] = synced_at
+  payload["programs"] = programs
+
   path = File.join(options[:out], "#{klass.platform_name}.json")
   json_text = JSON.pretty_generate(payload) + "\n"
   File.write(path, json_text)
+
+  scopes_sha256 = nil
+  if schema_version >= 2 && scraper.respond_to?(:scopes_by_id) && scraper.scopes_by_id.is_a?(Hash)
+    valid_ids = programs.each_with_object({}) { |p, h| h[p["id"]] = true }
+    sorted_scopes = {}
+    scraper.scopes_by_id.keys.sort.each do |pid|
+      norm_pid = VdpAtlasScraper::Model.slugify(pid)
+      next unless valid_ids[norm_pid]
+
+      sorted_scopes[norm_pid] = scraper.scopes_by_id[pid]
+    end
+    unless sorted_scopes.empty?
+      scopes_dir = File.join(options[:out], "scopes")
+      FileUtils.mkdir_p(scopes_dir)
+      scopes_payload = {
+        "schema_version" => schema_version,
+        "platform" => klass.platform_name,
+        "synced_at" => synced_at,
+        "scopes" => sorted_scopes
+      }
+      scopes_path = File.join(scopes_dir, "#{klass.platform_name}.json")
+      scopes_text = JSON.pretty_generate(scopes_payload) + "\n"
+      File.write(scopes_path, scopes_text)
+      scopes_sha256 = Digest::SHA256.hexdigest(scopes_text)
+    end
+  end
 
   failed_ids = scraper.respond_to?(:failed_ids) ? Array(scraper.failed_ids).uniq.sort : []
   enrichment_skipped = scraper.respond_to?(:enrichment_skipped) ? !!scraper.enrichment_skipped : false
@@ -61,6 +89,7 @@ scrapers.each do |klass|
   status = (failed_ids.empty? && !enrichment_skipped && !limited) ? "complete" : "partial"
   meta_payload = {
     "platform" => klass.platform_name,
+    "schema_version" => schema_version,
     "status" => status,
     "limited" => limited,
     "synced_at" => synced_at,
@@ -69,6 +98,7 @@ scrapers.each do |klass|
     "failed_ids" => failed_ids,
     "enrichment_skipped" => enrichment_skipped
   }
+  meta_payload["scopes_sha256"] = scopes_sha256 if scopes_sha256
   meta_path = File.join(options[:out], "#{klass.platform_name}.meta.json")
   File.write(meta_path, JSON.pretty_generate(meta_payload) + "\n")
 

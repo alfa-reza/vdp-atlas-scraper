@@ -10,13 +10,18 @@ module VdpAtlasScraper
         "yeswehack"
       end
 
-      attr_reader :failed_ids
+      def self.schema_version
+        2
+      end
+
+      attr_reader :failed_ids, :scopes_by_id
 
       # Fetches every public program, stopping after the last page
       # (items shorter than results_per_page) or after limit programs
       # when limit > 0.
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         @http = HttpClient.new
         today = Time.now.utc.strftime("%Y-%m-%d")
         programs = []
@@ -64,21 +69,31 @@ module VdpAtlasScraper
               end
 
             domains = []
-            scope_in_count = 0
+            scope_in = []
             (detail["scopes"] || []).each do |s|
+              next unless s.is_a?(Hash)
+
               target = s["scope"].to_s.strip
               next if target.empty?
 
-              scope_in_count += 1
+              stype = s["scope_type"].to_s.strip.downcase
+              stype = "other" if stype.empty?
+              scope_in << Model.asset(target, stype)
               domains << target
             end
-            scope_out_count = 0
+            scope_out = []
             (detail["out_of_scope"] || []).each do |s|
               target = s.to_s.strip
               next if target.empty?
 
-              scope_out_count += 1
+              scope_out << Model.asset(target, "other")
             end
+
+            scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+            scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+
+            pid = Model.slugify("ywh-#{slug}")
+            @scopes_by_id[pid] = { "in_scope" => scope_in, "out_of_scope" => scope_out }
 
             program = Model.program(
               id: "ywh-#{slug}",
@@ -94,10 +109,14 @@ module VdpAtlasScraper
               reward_max: reward_max,
               reward_currency: reward_currency,
               safe_harbor: "unknown",
-              scope_in_count: scope_in_count,
-              scope_out_count: scope_out_count,
+              scope_in_count: scope_in.length,
+              scope_out_count: scope_out.length,
               submission_state: submission_state,
-              managed: item["managed"]
+              managed: item["managed"],
+              platform_data: {
+                "slug" => slug,
+                "disabled" => false
+              }
             )
 
             programs << program

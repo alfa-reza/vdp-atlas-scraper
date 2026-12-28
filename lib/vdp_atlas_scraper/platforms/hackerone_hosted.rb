@@ -49,12 +49,19 @@ module VdpAtlasScraper
       ALLOWED_STATES = %w[open paused].freeze
       EXCLUDED_TEAM_STATES = %w[sandboxed soft_launched].freeze
 
+      attr_reader :scopes_by_id
+
       def self.platform_name
         "hackerone-hosted"
       end
 
+      def self.schema_version
+        2
+      end
+
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         new_session
         teams = fetch_directory(DIRECTORY_QUERY)
         raise "hackerone-hosted: no programs found" if teams.empty?
@@ -90,6 +97,7 @@ module VdpAtlasScraper
           domains = in_scope.map { |a| a["target"] }
           r_min, r_max, r_curr = extract_rewards(t)
           program_url = normalize_http_url(t["url"]) || "https://hackerone.com/#{handle}"
+          @scopes_by_id[pid] = { "in_scope" => in_scope, "out_of_scope" => out_scope }
 
           programs << Model.program(
             id: pid,
@@ -108,7 +116,8 @@ module VdpAtlasScraper
             scope_in_count: in_scope.length,
             scope_out_count: out_scope.length,
             submission_state: sub_state,
-            managed: t["triage_active"]
+            managed: t["triage_active"],
+            platform_data: build_platform_data(t, handle, gid_num)
           )
 
           break if limit.positive? && programs.length >= limit
@@ -118,6 +127,43 @@ module VdpAtlasScraper
       end
 
       private
+
+      def build_platform_data(team, handle, gid_num)
+        native_id = gid_num.positive? ? gid_num.to_s : (team["id"].to_s.strip.empty? ? nil : team["id"].to_s.strip)
+        team_state = team["state"].to_s.strip
+        team_state = nil if team_state.empty?
+        triage = team["triage_active"]
+        triage = nil unless [true, false].include?(triage)
+        base = normalize_number(team["base_bounty"])
+
+        rows = team.dig("bounty_table", "bounty_table_rows", "nodes") || []
+        bounty_table = rows.filter_map do |row|
+          next unless row.is_a?(Hash)
+
+          {
+            "low" => normalize_number(row["low"]),
+            "medium" => normalize_number(row["medium"]),
+            "high" => normalize_number(row["high"]),
+            "critical" => normalize_number(row["critical"])
+          }
+        end
+
+        {
+          "handle" => handle,
+          "native_id" => native_id,
+          "team_state" => team_state,
+          "triage_active" => triage,
+          "base_bounty" => base,
+          "bounty_table" => bounty_table
+        }
+      end
+
+      def normalize_number(val)
+        return nil unless val.is_a?(Numeric)
+        return val.to_i if val.is_a?(Float) && val.finite? && val == val.trunc
+
+        val
+      end
 
       def extract_rewards(team)
         vals = []
@@ -164,7 +210,9 @@ module VdpAtlasScraper
             type = n["asset_type"].to_s.downcase.strip
             next if target.empty? || type.empty?
 
-            asset = Model.asset(target, type)
+            efb = n["eligible_for_bounty"]
+            efb = nil unless [true, false].include?(efb)
+            asset = Model.asset(target, type, eligible_for_bounty: efb)
             key = [asset["target"], asset["type"]]
             next if seen[key]
 

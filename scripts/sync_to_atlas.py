@@ -111,8 +111,26 @@ def merge_preserved_records(new_doc: dict, old_progs: list, meta: dict) -> list:
 VALID_META_STATUSES = {"complete", "partial"}
 
 
+def merge_preserved_scopes(
+    new_scopes: dict,
+    old_scopes: dict,
+    final_program_ids: set[str],
+    meta: dict,
+) -> dict:
+    merged = {pid: val for pid, val in new_scopes.items() if pid in final_program_ids}
+    failed_ids = set(meta.get("failed_ids") or [])
+    for pid in failed_ids:
+        if pid in final_program_ids and pid in old_scopes:
+            merged[pid] = old_scopes[pid]
+    return dict(sorted(merged.items()))
+
+
 def validate_staged_metadata(
-    src: pathlib.Path, raw_bytes: bytes, new_doc: object, meta_path: pathlib.Path
+    src: pathlib.Path,
+    raw_bytes: bytes,
+    new_doc: object,
+    meta_path: pathlib.Path,
+    scopes_raw_bytes: bytes | None = None,
 ) -> tuple[dict | None, str | None]:
     if not isinstance(new_doc, dict):
         return None, "invalid JSON payload"
@@ -134,6 +152,12 @@ def validate_staged_metadata(
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if meta["sha256"] != actual_sha:
             return None, "metadata sha256 mismatch"
+    if "scopes_sha256" in meta:
+        if scopes_raw_bytes is None:
+            return None, "missing staged scope sidecar"
+        actual_scopes_sha = hashlib.sha256(scopes_raw_bytes).hexdigest()
+        if meta["scopes_sha256"] != actual_scopes_sha:
+            return None, "metadata scopes_sha256 mismatch"
     if "program_count" in meta and meta["program_count"] != len(new_doc.get("programs", [])):
         return None, "metadata program_count mismatch"
     if "synced_at" in meta and meta["synced_at"] != new_doc.get("synced_at"):
@@ -143,7 +167,12 @@ def validate_staged_metadata(
     return meta, None
 
 
-def validate_platform_candidate(new_doc: dict, filename: str, repo_dir: pathlib.Path) -> str | None:
+def validate_platform_candidate(
+    new_doc: dict,
+    filename: str,
+    repo_dir: pathlib.Path,
+    scopes_doc: dict | None = None,
+) -> str | None:
     validator_script = repo_dir / "scripts" / "validate_platforms.py"
     if not validator_script.is_file():
         return None
@@ -158,6 +187,13 @@ def validate_platform_candidate(new_doc: dict, filename: str, repo_dir: pathlib.
             json.dumps(new_doc, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        if scopes_doc is not None:
+            scopes_dir = plat_dir / "scopes"
+            scopes_dir.mkdir(parents=True)
+            (scopes_dir / filename).write_text(
+                json.dumps(scopes_doc, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
         proc = subprocess.run(
             ["python3", str(validator_script), str(tmp_data)],
             cwd=repo_dir,
@@ -189,8 +225,21 @@ def sync_staged_files(
             skipped_guard.append(f"{src.stem} (malformed JSON: {e})")
             continue
 
+        staged_scopes_path = staged_dir / "scopes" / src.name
+        scopes_raw_bytes = staged_scopes_path.read_bytes() if staged_scopes_path.is_file() else None
+        new_scopes_doc: dict | None = None
+        if scopes_raw_bytes is not None:
+            try:
+                new_scopes_doc = json.loads(scopes_raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                skipped_guard.append(f"{src.stem} (malformed scopes JSON: {e})")
+                continue
+            if not isinstance(new_scopes_doc, dict) or not isinstance(new_scopes_doc.get("scopes"), dict):
+                skipped_guard.append(f"{src.stem} (invalid scopes payload)")
+                continue
+
         meta_path = src.with_suffix(".meta.json")
-        meta, meta_err = validate_staged_metadata(src, raw_bytes, new_doc, meta_path)
+        meta, meta_err = validate_staged_metadata(src, raw_bytes, new_doc, meta_path, scopes_raw_bytes=scopes_raw_bytes)
         if meta_err or meta is None:
             skipped_guard.append(f"{src.stem} ({meta_err})")
             continue
@@ -200,18 +249,44 @@ def sync_staged_files(
             skipped_guard.append(f"{src.stem} (programs must be a list)")
             continue
         dst = dest_dir / src.name
+        dst_scopes = dest_dir / "scopes" / src.name
+
+        old_scopes_map: dict | None = None
+        if dst_scopes.is_file():
+            try:
+                old_scopes_doc = json.loads(dst_scopes.read_text(encoding="utf-8"))
+                if isinstance(old_scopes_doc, dict) and isinstance(old_scopes_doc.get("scopes"), dict):
+                    old_scopes_map = old_scopes_doc["scopes"]
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                old_scopes_map = None
 
         if dst.is_file():
             old_doc = json.loads(dst.read_text(encoding="utf-8"))
             old_progs = old_doc.get("programs", []) if isinstance(old_doc, dict) else old_doc
+            old_sv = old_doc.get("schema_version", 1) if isinstance(old_doc, dict) else 1
+            new_sv = new_doc.get("schema_version", 1)
             if meta.get("failed_ids") or meta.get("enrichment_skipped"):
                 new_progs = merge_preserved_records(new_doc, old_progs, meta)
                 new_doc["programs"] = new_progs
 
+            if new_scopes_doc is not None:
+                final_ids = {p.get("id") for p in new_progs if isinstance(p, dict) and p.get("id")}
+                new_scopes_doc["scopes"] = merge_preserved_scopes(
+                    new_scopes_doc["scopes"],
+                    old_scopes_map or {},
+                    final_ids,
+                    meta,
+                )
+
             if old_progs and (not new_progs or len(new_progs) < len(old_progs) * 0.5):
                 skipped_guard.append(f"{src.stem} ({len(old_progs)} -> {len(new_progs)})")
                 continue
-            if new_progs == old_progs:
+
+            scopes_unchanged = (
+                (new_scopes_doc is None and old_scopes_map is None)
+                or (new_scopes_doc is not None and old_scopes_map == new_scopes_doc["scopes"])
+            )
+            if new_progs == old_progs and old_sv == new_sv and scopes_unchanged:
                 unchanged.append(src.stem)
                 continue
         elif not new_progs:
@@ -219,12 +294,15 @@ def sync_staged_files(
             continue
 
         if repo_dir is not None:
-            val_err = validate_platform_candidate(new_doc, src.name, repo_dir)
+            val_err = validate_platform_candidate(new_doc, src.name, repo_dir, scopes_doc=new_scopes_doc)
             if val_err:
                 skipped_guard.append(f"{src.stem} (validation failed: {val_err})")
                 continue
 
         dst.write_text(json.dumps(new_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if new_scopes_doc is not None:
+            dst_scopes.parent.mkdir(parents=True, exist_ok=True)
+            dst_scopes.write_text(json.dumps(new_scopes_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         updated.append(f"{src.stem}: {len(new_progs)}")
 
     # Retire legacy monolithic hackerone.json once hackerone-hosted.json is in place.

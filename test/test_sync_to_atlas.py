@@ -1,3 +1,4 @@
+import hashlib
 import json
 import pathlib
 import sys
@@ -317,6 +318,102 @@ class TestSyncToAtlas(unittest.TestCase):
             self.assertTrue(any("yeswehack (validation failed:" in s for s in skipped_guard))
             preserved_ywh = json.loads((dest / "yeswehack.json").read_text(encoding="utf-8"))
             self.assertEqual("ywh-old", preserved_ywh["programs"][0]["id"])
+
+    def test_scope_sidecar_sync_preservation_and_antichurn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = pathlib.Path(tmp) / "staged"
+            dest = pathlib.Path(tmp) / "dest"
+            (staged / "scopes").mkdir(parents=True)
+            (dest / "scopes").mkdir(parents=True)
+
+            old_keep = make_prog("ig-keep")
+            old_keep["scope_in_count"] = 1
+            old_failed = make_prog("ig-failed")
+            old_failed["scope_in_count"] = 1
+            (dest / "intigriti.json").write_text(
+                json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-10", "programs": [old_failed, old_keep]}),
+                encoding="utf-8",
+            )
+            (dest / "scopes" / "intigriti.json").write_text(
+                json.dumps({
+                    "schema_version": 2,
+                    "platform": "intigriti",
+                    "synced_at": "2026-12-10",
+                    "scopes": {
+                        "ig-keep": {"in_scope": [{"target": "keep.example", "type": "url", "bounty_tier": "Tier 1"}], "out_of_scope": []},
+                        "ig-failed": {"in_scope": [{"target": "failed.example", "type": "url", "bounty_tier": "Tier 2"}], "out_of_scope": []},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            new_keep = make_prog("ig-keep")
+            new_keep["scope_in_count"] = 1
+            prog_bytes = (json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-11", "programs": [new_keep]}, indent=2) + "\n").encode("utf-8")
+            scopes_bytes = (json.dumps({
+                "schema_version": 2,
+                "platform": "intigriti",
+                "synced_at": "2026-12-11",
+                "scopes": {
+                    "ig-keep": {"in_scope": [{"target": "keep.example", "type": "url", "bounty_tier": "Tier 1"}], "out_of_scope": []},
+                },
+            }, indent=2) + "\n").encode("utf-8")
+            (staged / "intigriti.json").write_bytes(prog_bytes)
+            (staged / "scopes" / "intigriti.json").write_bytes(scopes_bytes)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({
+                    "platform": "intigriti",
+                    "schema_version": 2,
+                    "status": "partial",
+                    "limited": False,
+                    "synced_at": "2026-12-11",
+                    "program_count": 1,
+                    "sha256": hashlib.sha256(prog_bytes).hexdigest(),
+                    "scopes_sha256": hashlib.sha256(scopes_bytes).hexdigest(),
+                    "failed_ids": ["ig-failed"],
+                }),
+                encoding="utf-8",
+            )
+
+            # Both program and scope for ig-failed are preserved, making the merged result identical -> unchanged!
+            updated, unchanged, skipped_guard = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual([], updated)
+            self.assertEqual(["intigriti"], unchanged)
+            self.assertEqual([], skipped_guard)
+
+            # Now change ig-keep scope asset -> should update and still preserve ig-failed scope
+            scopes_bytes_v2 = (json.dumps({
+                "schema_version": 2,
+                "platform": "intigriti",
+                "synced_at": "2026-12-12",
+                "scopes": {
+                    "ig-keep": {"in_scope": [{"target": "keep-v2.example", "type": "url", "bounty_tier": "Tier 1"}], "out_of_scope": []},
+                },
+            }, indent=2) + "\n").encode("utf-8")
+            prog_bytes_v2 = (json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-12", "programs": [new_keep]}, indent=2) + "\n").encode("utf-8")
+            (staged / "intigriti.json").write_bytes(prog_bytes_v2)
+            (staged / "scopes" / "intigriti.json").write_bytes(scopes_bytes_v2)
+            (staged / "intigriti.meta.json").write_text(
+                json.dumps({
+                    "platform": "intigriti",
+                    "schema_version": 2,
+                    "status": "partial",
+                    "limited": False,
+                    "synced_at": "2026-12-12",
+                    "program_count": 1,
+                    "sha256": hashlib.sha256(prog_bytes_v2).hexdigest(),
+                    "scopes_sha256": hashlib.sha256(scopes_bytes_v2).hexdigest(),
+                    "failed_ids": ["ig-failed"],
+                }),
+                encoding="utf-8",
+            )
+            updated, unchanged, skipped_guard = sync_to_atlas.sync_staged_files(staged, dest)
+            self.assertEqual(["intigriti: 2"], updated)
+            self.assertEqual([], skipped_guard)
+            synced_scopes = json.loads((dest / "scopes" / "intigriti.json").read_text(encoding="utf-8"))["scopes"]
+            self.assertEqual(["ig-failed", "ig-keep"], sorted(synced_scopes.keys()))
+            self.assertEqual("failed.example", synced_scopes["ig-failed"]["in_scope"][0]["target"])
+            self.assertEqual("keep-v2.example", synced_scopes["ig-keep"]["in_scope"][0]["target"])
 
 
 if __name__ == "__main__":

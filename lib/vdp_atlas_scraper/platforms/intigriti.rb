@@ -12,6 +12,10 @@ module VdpAtlasScraper
         "intigriti"
       end
 
+      def self.schema_version
+        2
+      end
+
       ALGOLIA_URL = "https://aazuksyar4-dsn.algolia.net/1/indexes/*/queries"
       ALGOLIA_API_KEY = "70d8a3400477311f27ce002ec953aeb0"
       ALGOLIA_APP_ID = "AAZUKSYAR4"
@@ -21,10 +25,11 @@ module VdpAtlasScraper
       TYPE_NAMES = ["_", "url", "android", "ios", "iprange", "device", "other", "wildcard"].freeze
       TIER_NAMES = ["", "No Bounty", "Tier 3", "Tier 2", "Tier 1", "Out of scope"].freeze
 
-      attr_reader :failed_ids
+      attr_reader :failed_ids, :scopes_by_id
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         http = HttpClient.new
 
         hits = fetch_algolia_programs(http)
@@ -120,10 +125,11 @@ module VdpAtlasScraper
           assets = ag["assets"]
           if assets && !assets.empty?
             assets.each do |a|
-              aa = map_asset(a)
+              tier = tier_name_of(a["bountyTierId"].to_i)
+              aa = map_asset(a, bounty_tier: tier.empty? ? nil : tier)
               next unless aa
 
-              if tier_name_of(a["bountyTierId"].to_i) == "Out of scope"
+              if tier == "Out of scope"
                 scope_out << aa
               else
                 scope_in << aa
@@ -132,10 +138,11 @@ module VdpAtlasScraper
               end
             end
           else
-            aa = map_single_asset(ag)
+            tier = tier_name_of(ag["bountyTierId"].to_i)
+            aa = map_single_asset(ag, bounty_tier: tier.empty? ? nil : tier)
             next unless aa
 
-            if tier_name_of(ag["bountyTierId"].to_i) == "Out of scope"
+            if tier == "Out of scope"
               scope_out << aa
             else
               scope_in << aa
@@ -144,6 +151,9 @@ module VdpAtlasScraper
             end
           end
         end
+
+        scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
 
         min_bounty = h["minBounty"] || {}
         max_bounty = h["maxBounty"] || {}
@@ -156,6 +166,25 @@ module VdpAtlasScraper
         if !max_value.zero? && max_bounty["currency"].to_s != ""
           reward_cur = max_bounty["currency"].to_s
         end
+
+        company_handle = h["companyHandle"].to_s.strip
+        handle = h["handle"].to_s.strip
+        pid = Model.slugify("ig-#{company_handle.downcase}-#{handle.downcase}")
+        @scopes_by_id ||= {}
+        @scopes_by_id[pid] = { "in_scope" => scope_in, "out_of_scope" => scope_out }
+
+        native_id = (h["programId"] || h["id"]).to_s.strip
+        native_id = nil if native_id.empty?
+        status_name = status_name_of(h["status"])
+        status_name = nil if status_name == "_"
+        conf_name = conf_name_of(h["confidentialityLevel"])
+        conf_name = nil if conf_name == "_"
+        tac_req = [true, false].include?(h["tacRequired"]) ? h["tacRequired"] : nil
+        tfa_req = [true, false].include?(h["twoFactorRequired"]) ? h["twoFactorRequired"] : nil
+        min_cur = min_bounty.is_a?(Hash) ? min_bounty["currency"].to_s.strip : ""
+        min_cur = nil if min_cur.empty?
+        scope_updated_at = latest["createdAt"]
+        scope_updated_at = nil unless scope_updated_at.is_a?(Integer) || (scope_updated_at.is_a?(String) && !scope_updated_at.strip.empty?)
 
         Model.program(
           id: "ig-#{h['companyHandle'].to_s.downcase}-#{h['handle'].to_s.downcase}",
@@ -174,18 +203,32 @@ module VdpAtlasScraper
           submission_state: "open",
           managed: false,
           scope_in_count: scope_in.length,
-          scope_out_count: scope_out.length
+          scope_out_count: scope_out.length,
+          platform_data: {
+            "company_handle" => company_handle,
+            "handle" => handle,
+            "native_id" => native_id,
+            "status" => status_name,
+            "confidentiality_level" => conf_name,
+            "tac_required" => tac_req,
+            "two_factor_required" => tfa_req,
+            "min_bounty_currency" => min_cur,
+            "scope_updated_at" => scope_updated_at
+          }
         )
       end
 
-      def map_asset(a)
+      def map_asset(a, bounty_tier: nil)
         tname = type_name_of(a["typeId"].to_i).strip
         return nil if tname.empty? || tname == "_"
 
-        Model.asset(a["name"].to_s, tname)
+        target = a["name"].to_s.strip
+        return nil if target.empty?
+
+        Model.asset(target, tname, bounty_tier: bounty_tier)
       end
 
-      def map_single_asset(ag)
+      def map_single_asset(ag, bounty_tier: nil)
         tid = ag["typeId"].to_i
         tid = 6 if tid.zero? # fallback "other"
         tname = type_name_of(tid)
@@ -195,7 +238,7 @@ module VdpAtlasScraper
         name = name.strip
         return nil if name.empty?
 
-        Model.asset(name, tname)
+        Model.asset(name, tname, bounty_tier: bounty_tier)
       end
 
       def bounty_value(bounty)

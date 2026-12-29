@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "date"
 require "json"
 require "uri"
 
@@ -30,13 +31,18 @@ module VdpAtlasScraper
         "hackenproof"
       end
 
+      def self.schema_version
+        2
+      end
+
       EXCLUDED_STATES = %w[completed finished ended closed disabled archived].freeze
       EXCLUDED_TYPES = %w[audit audits hackathon challenge competition contest].freeze
 
-      attr_reader :failed_ids
+      attr_reader :failed_ids, :scopes_by_id
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         @http = HttpClient.new(pacing: 0.5)
         @company_websites = {}
         programs = []
@@ -125,8 +131,8 @@ module VdpAtlasScraper
 
       def map_program(src, item, detail, slug)
         domains = []
-        scope_in_count = 0
-        scope_out_count = 0
+        scope_in = []
+        scope_out = []
 
         Array(detail["scopes"]).each do |s|
           next unless s.is_a?(Hash)
@@ -134,16 +140,22 @@ module VdpAtlasScraper
           target = s["target"].to_s.strip
           next if target.empty?
 
+          stype = presence(s["title"]) || "other"
+          asset = Model.asset(target, stype, criticality: presence(s["criticality"]))
           if s["out_of_scope"]
-            scope_out_count += 1
+            scope_out << asset
           else
-            scope_in_count += 1
+            scope_in << asset
             domains << target
           end
         end
+        scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
 
-        company_slug = detail.dig("company", "slug").to_s.strip
-        website = company_slug.empty? ? nil : fetch_company_website(company_slug)
+        company = detail["company"].is_a?(Hash) ? detail["company"] : {}
+        company_slug = presence(company["slug"])
+        company_name = presence(company["company_name"])
+        website = company_slug ? fetch_company_website(company_slug) : nil
 
         is_vdp = src[:kind] == :vdp || detail["program_type"].to_s.strip.downcase == "vdp"
         offers_bounties, reward_min, reward_max, reward_currency = bounty_info(item, detail, is_vdp)
@@ -151,11 +163,14 @@ module VdpAtlasScraper
         name = (detail["title"] || item["title"]).to_s.strip
         name = slug if name.empty?
 
-        mgr = (detail["managed_by_company_name"] || item["managed_by_company_name"]).to_s.strip.downcase
-        managed = mgr.start_with?("hacken")
+        managed_by_raw = presence(pick(detail, item, "managed_by_company_name"))
+        managed = managed_by_raw.to_s.downcase.start_with?("hacken")
+
+        pid = "hp-#{slug}"
+        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
         Model.program(
-          id: "hp-#{slug}",
+          id: pid,
           platform: "hackenproof",
           name: name,
           program_url: "#{src[:web_prefix]}/#{slug}",
@@ -168,11 +183,141 @@ module VdpAtlasScraper
           reward_max: reward_max,
           reward_currency: reward_currency,
           safe_harbor: "unknown",
-          scope_in_count: scope_in_count,
-          scope_out_count: scope_out_count,
+          scope_in_count: scope_in.length,
+          scope_out_count: scope_out.length,
           submission_state: derive_submission_state(item, detail),
-          managed: managed
+          managed: managed,
+          platform_data: build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw)
         )
+      end
+
+      def build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw)
+        {
+          "slug" => slug,
+          "company_slug" => company_slug,
+          "company_name" => company_name,
+          "program_type" => presence(pick(detail, item, "program_type")),
+          "private" => bool_or_nil(pick(detail, item, "private")),
+          "managed_by_company_name" => managed_by_raw,
+          "kyc_required" => bool_or_nil(pick(detail, item, "kyc_required")),
+          "kyc_required_for_payment" => bool_or_nil(pick(detail, item, "kyc_required_for_payment")),
+          "poc_required" => bool_or_nil(pick(detail, item, "poc_required")),
+          "dual_defence" => bool_or_nil(pick(detail, item, "dual_defence")),
+          "submission_cost" => num_or_nil(pick(detail, item, "submission_cost")),
+          "min_reputation_points" => num_or_nil(pick(detail, item, "min_reputation_points")),
+          "start_date" => normalize_date(pick(detail, item, "start_date")),
+          "end_date" => normalize_date(pick(detail, item, "end_date")),
+          "published_date" => normalize_date(pick(detail, item, "published_date")),
+          "updated_at" => normalize_date(pick(detail, item, "updated_at")),
+          "unending_program" => bool_or_nil(pick(detail, item, "unending_program")),
+          "total_rewards" => num_or_nil(pick(detail, item, "total_rewards")),
+          "rewards" => map_rewards(detail["rewards"]),
+          "sla" => map_sla(detail["sla"]),
+          "labels" => map_labels(pick(detail, item, "labels")),
+          "repo_url" => normalize_website(pick(detail, item, "repo_url")),
+          "pool_url" => normalize_website(pick(detail, item, "pool_url")),
+          "final_report_url" => normalize_website(pick(detail, item, "final_report_url")),
+          "submitted_reports" => nonneg_int_or_nil(pick(detail, item, "submitted_reports")),
+          "valid_reports_count" => nonneg_int_or_nil(pick(detail, item, "valid_reports_count")),
+          "views_count" => nonneg_int_or_nil(pick(detail, item, "views_count"))
+        }
+      end
+
+      def pick(detail, item, key)
+        return detail[key] if detail.key?(key) && !detail[key].nil?
+
+        item[key]
+      end
+
+      def map_rewards(raw)
+        return nil unless raw.is_a?(Hash)
+
+        {
+          "low_min" => num_or_nil(raw["low_min"]),
+          "low_max" => num_or_nil(raw["low_max"]),
+          "medium_min" => num_or_nil(raw["medium_min"]),
+          "medium_max" => num_or_nil(raw["medium_max"]),
+          "high_min" => num_or_nil(raw["high_min"]),
+          "high_max" => num_or_nil(raw["high_max"]),
+          "critical_min" => num_or_nil(raw["critical_min"]),
+          "critical_max" => num_or_nil(raw["critical_max"])
+        }
+      end
+
+      def map_sla(raw)
+        return nil unless raw.is_a?(Hash)
+
+        {
+          "first_response" => int_or_nil(raw["first_response"]),
+          "resolution_time" => int_or_nil(raw["resolution_time"]),
+          "time_to_reward" => int_or_nil(raw["time_to_reward"]),
+          "time_to_triage" => int_or_nil(raw["time_to_triage"])
+        }
+      end
+
+      def map_labels(raw)
+        return nil unless raw.is_a?(Hash)
+
+        {
+          "types" => string_array(raw["types"]),
+          "languages" => string_array(raw["languages"]),
+          "platforms" => string_array(raw["platforms"]),
+          "project_types" => string_array(raw["project_types"])
+        }
+      end
+
+      def presence(value)
+        return nil if value.nil?
+
+        s = value.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(value)
+        [true, false].include?(value) ? value : nil
+      end
+
+      def string_array(value)
+        Array(value).filter_map { |v| presence(v) }
+      end
+
+      def num_or_nil(val)
+        return nil if val.nil?
+
+        num = case val
+              when Numeric
+                val
+              when String
+                s = val.strip
+                return nil if s.empty?
+
+                Float(s, exception: false)
+              end
+        return nil if num.nil? || (num.is_a?(Float) && !num.finite?)
+
+        num.is_a?(Float) && num == num.truncate ? num.to_i : num
+      end
+
+      def int_or_nil(val)
+        return val if val.is_a?(Integer)
+        return nil unless val.is_a?(String)
+
+        s = val.strip
+        s.match?(/\A-?\d+\z/) ? s.to_i : nil
+      end
+
+      def nonneg_int_or_nil(val)
+        i = int_or_nil(val)
+        i && i >= 0 ? i : nil
+      end
+
+      def normalize_date(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        Date.parse(str).strftime("%Y-%m-%d")
+      rescue Date::Error, ArgumentError
+        nil
       end
 
       def bounty_info(item, detail, is_vdp)

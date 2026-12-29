@@ -2116,4 +2116,359 @@ class TestScraperRegressions < Minitest::Test
       })
     )
   end
+
+  def test_batch1_per_platform_data_and_scopes
+    require "tmpdir"
+    require "fileutils"
+
+    # 1. Immunefi: structured platform_data, duplicate assets preserved, primaryPaymentWallet/rewardsPool/isSafeHarbor omitted
+    im_catalog = [
+      {
+        "slug" => "demo-defi",
+        "project" => "Demo DeFi",
+        "websiteUrl" => "https://demo.example/",
+        "launchDate" => "2025-01-10T05:00:00.000Z",
+        "endDate" => nil,
+        "updatedDate" => "2026-12-28T11:29:46.044Z",
+        "pausedAt" => nil,
+        "evaluationEndDate" => nil,
+        "kyc" => true,
+        "inviteOnly" => false,
+        "isPaused" => false,
+        "hideAssetsInScope" => nil,
+        "ecosystem" => ["ETH"],
+        "productType" => ["DEX"],
+        "programType" => ["Smart Contract"],
+        "projectType" => ["Defi"],
+        "rewardsToken" => "USDC",
+        "rewardsPool" => 0,
+        "primaryPaymentWallet" => "EVM",
+        "githubUrl" => "https://github.com/demo/contracts",
+        "language" => ["Solidity"],
+        "features" => ["Payout Flow"],
+        "immunefiStandard" => true,
+        "responsiblePublicationCategory" => "category_3",
+        "tenPercentEconomicRule" => true,
+        "maxBounty" => 500_000,
+        "rewards" => [
+          {
+            "id" => 1,
+            "severity" => "critical",
+            "assetType" => "smart_contract",
+            "rewardModel" => "range",
+            "minReward" => 30_000,
+            "maxReward" => 500_000,
+            "rewardCalculationPercentage" => 10,
+            "pocRequired" => true,
+            "primacy" => nil
+          }
+        ],
+        "assets" => [
+          { "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract", "isPrimacyOfImpact" => true, "isSafeHarbor" => false },
+          { "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract", "isPrimacyOfImpact" => false, "isSafeHarbor" => false }
+        ]
+      }
+    ]
+    im_http = Object.new
+    im_http.define_singleton_method(:get_json) { |_url| im_catalog }
+    prev_http_new = VdpAtlasScraper::HttpClient.method(:new)
+    VdpAtlasScraper::HttpClient.define_singleton_method(:new) { |**_kw| im_http }
+    im = VdpAtlasScraper::Platforms::Immunefi.new
+    im_progs = im.scrape
+    VdpAtlasScraper::HttpClient.define_singleton_method(:new, prev_http_new)
+
+    assert_equal 2, VdpAtlasScraper::Platforms::Immunefi.schema_version
+    assert_equal 1, im_progs.length
+    im_pd = im_progs[0]["platform_data"]
+    assert_equal "demo-defi", im_pd["slug"]
+    assert_equal "2025-01-10T05:00:00Z", im_pd["launch_date"]
+    assert_equal "2026-12-28T11:29:46Z", im_pd["updated_date"]
+    assert_equal true, im_pd["kyc"]
+    assert_equal "USDC", im_pd["rewards_token"]
+    assert_equal "https://github.com/demo/contracts", im_pd["github_url"]
+    assert_equal "category_3", im_pd["responsible_publication_category"]
+    assert_equal true, im_pd["ten_percent_economic_rule"]
+    refute im_pd.key?("primary_payment_wallet")
+    refute im_pd.key?("rewards_pool")
+    assert_equal 1, im_pd["rewards"].length
+    assert_equal "critical", im_pd["rewards"][0]["severity"]
+    assert_equal "unknown", im_progs[0]["safe_harbor"]
+    assert_equal 2, im_progs[0]["scope_in_count"]
+    assert_nil im_progs[0]["scope_out_count"]
+    assert_equal 2, im.scopes_by_id["im-demo-defi"]["in_scope"].length
+    assert_equal [], im.scopes_by_id["im-demo-defi"]["out_of_scope"]
+    refute im.scopes_by_id["im-demo-defi"]["in_scope"][0].key?("is_safe_harbor")
+    assert_includes [true, false], im.scopes_by_id["im-demo-defi"]["in_scope"][0]["is_primacy_of_impact"]
+
+    # 2. HackenProof: structured platform_data, Private strings -> nil, focus_area omitted, scopes criticality preserved
+    hp = VdpAtlasScraper::Platforms::Hackenproof.new
+    hp_responses = {
+      "https://hackenproof.com/programs-api/programs?not_audits=true&page=1&per_page=100" => [
+        {
+          "programs" => [
+            {
+              "slug" => "private-stats",
+              "title" => "Private Stats",
+              "state" => "published",
+              "status" => { "name" => "Active" },
+              "min_bounty" => "100.0",
+              "max_bounty" => "10000.0",
+              "managed_by_company_name" => "HackenProof",
+              "total_rewards" => "Private",
+              "submitted_reports" => "Private",
+              "published_date" => "09 Dec 2026"
+            }
+          ],
+          "next_page" => nil
+        }.to_json,
+        200
+      ],
+      "https://hackenproof.com/programs-api/vdp_programs?page=1&per_page=100" => [{ "programs" => [], "next_page" => nil }.to_json, 200],
+      "https://hackenproof.com/programs-api/programs/private-stats" => [
+        {
+          "slug" => "private-stats",
+          "title" => "Private Stats",
+          "company" => { "slug" => "pco", "company_name" => "Private Co" },
+          "private" => false,
+          "managed_by_company_name" => "HackenProof",
+          "kyc_required" => false,
+          "kyc_required_for_payment" => true,
+          "poc_required" => true,
+          "dual_defence" => false,
+          "submission_cost" => 1,
+          "min_reputation_points" => 100,
+          "start_date" => "09 Dec 2026",
+          "end_date" => nil,
+          "published_date" => "09 Dec 2026",
+          "updated_at" => "16 Dec 2026",
+          "unending_program" => true,
+          "total_rewards" => "Private",
+          "submitted_reports" => "Private",
+          "valid_reports_count" => 4,
+          "views_count" => 2500,
+          "min_bounty" => "100.0",
+          "max_bounty" => "10000.0",
+          "state" => "published",
+          "status" => { "name" => "Active" },
+          "focus_area" => "## Long markdown policy prose",
+          "rewards" => {
+            "low_min" => 100, "low_max" => 500,
+            "medium_min" => 500, "medium_max" => 2000,
+            "high_min" => 2000, "high_max" => 5000,
+            "critical_min" => 5000, "critical_max" => 10_000
+          },
+          "sla" => { "first_response" => 3, "resolution_time" => 14, "time_to_reward" => 7, "time_to_triage" => 3 },
+          "labels" => { "types" => ["Web"], "languages" => ["Solidity"], "platforms" => [], "project_types" => ["DeFi"] },
+          "repo_url" => "",
+          "pool_url" => "https://github.com/pco/pool",
+          "final_report_url" => "",
+          "scopes" => [
+            { "target" => "https://app.pco.example", "title" => "Web", "criticality" => "Critical", "out_of_scope" => false, "target_description" => "markdown prose" },
+            { "target" => "https://docs.pco.example", "title" => "Web", "criticality" => "None", "out_of_scope" => true }
+          ]
+        }.to_json,
+        200
+      ],
+      "https://hackenproof.com/programs-api/companies/pco" => [{ "website_link" => "https://pco.example" }.to_json, 200]
+    }
+    hp.define_singleton_method(:fetch) { |url| hp_responses.fetch(url) }
+    hp_progs = hp.scrape
+
+    assert_equal 2, VdpAtlasScraper::Platforms::Hackenproof.schema_version
+    hp_pd = hp_progs[0]["platform_data"]
+    assert_equal "pco", hp_pd["company_slug"]
+    assert_equal "Private Co", hp_pd["company_name"]
+    assert_equal "2026-12-09", hp_pd["published_date"]
+    assert_equal "2026-12-16", hp_pd["updated_at"]
+    assert_nil hp_pd["total_rewards"]
+    assert_nil hp_pd["submitted_reports"]
+    assert_equal 4, hp_pd["valid_reports_count"]
+    assert_equal 2500, hp_pd["views_count"]
+    assert_equal "https://github.com/pco/pool", hp_pd["pool_url"]
+    assert_nil hp_pd["repo_url"]
+    refute hp_pd.key?("focus_area")
+    assert_equal [{ "target" => "https://app.pco.example", "type" => "Web", "criticality" => "Critical" }], hp.scopes_by_id["hp-private-stats"]["in_scope"]
+    assert_equal [{ "target" => "https://docs.pco.example", "type" => "Web", "criticality" => "None" }], hp.scopes_by_id["hp-private-stats"]["out_of_scope"]
+
+    # 3. Standoff365: reward tiers, vendor, rating, statistics, scope severity, confirmation-gated omitted from sidecar
+    so_http = Object.new
+    so_build = "b1"
+    so_responses = {
+      "https://api.standoff365.com/api/bug-bounty/program?page=1" => [
+        200,
+        {
+          "items" => [
+            {
+              "id" => 10, "slug" => "demo-so", "name" => "Demo SO",
+              "status" => "published", "terms" => "only_vuln",
+              "visibility" => "public", "withConfirmation" => false,
+              "needsConfirmation" => false, "finished" => false,
+              "archivedAt" => nil, "publishedAt" => "2024-01-01T00:00:00.123456Z",
+              "finishedAt" => nil, "reportsForbidden" => false,
+              "rewardKind" => "money", "standoffTriage" => true,
+              "triageType" => "full", "hasTriagers" => true,
+              "allowedCountries" => [643], "ageRestriction" => 18,
+              "kycRequired" => false
+            },
+            {
+              "id" => 11, "slug" => "gated-so", "name" => "Gated SO",
+              "status" => "published", "terms" => "only_vuln",
+              "visibility" => "public", "withConfirmation" => true,
+              "needsConfirmation" => true, "finished" => false,
+              "archivedAt" => nil, "reportsForbidden" => false,
+              "rewardKind" => "money", "standoffTriage" => false,
+              "triageType" => "no", "hasTriagers" => nil
+            }
+          ],
+          "page" => 1, "total" => 1
+        }.to_json
+      ],
+      "https://bugbounty.standoff365.com/en-US/programs" => [
+        200,
+        %(<script id="__NEXT_DATA__" type="application/json">#{{ "buildId" => so_build, "props" => { "pageProps" => {} } }.to_json}</script>)
+      ],
+      "https://bugbounty.standoff365.com/_next/data/#{so_build}/en-US/programs/demo-so.json" => [
+        200,
+        {
+          "pageProps" => {
+            "program" => {
+              "id" => 10, "name" => "Demo SO",
+              "vendor" => { "id" => 99, "name" => "Demo Vendor", "shortName" => "dv", "status" => "active", "partnerName" => nil, "partnerId" => 1, "description" => "do not emit" },
+              "rating" => { "status" => "visible", "value" => 4.8 },
+              "statistics" => {
+                "reportsAccepted" => 5, "reportsTotal" => 10, "reportsInProgress" => nil,
+                "lastAcceptedReportDate" => "2026-12-01T12:00:00.500Z",
+                "avgFirstResponseSeconds" => 3600.5, "avgDecisionSeconds" => 86_400.0,
+                "avgRewardAssignmentSeconds" => nil,
+                "rewards" => { "rub" => { "min" => 5000, "max" => 100_000, "totalBounties" => 250_000, "averageBounty" => 50_000, "sumLastPeriod" => 50_000 } }
+              }
+            },
+            "reward" => {
+              "currency" => "rub", "onlyMaxPayment" => false,
+              "none" => { "minReward" => 0, "maxReward" => 0 },
+              "low" => { "minReward" => 5000, "maxReward" => 10_000 },
+              "medium" => { "minReward" => 10_000, "maxReward" => 30_000 },
+              "high" => { "minReward" => 30_000, "maxReward" => 60_000 },
+              "critical" => { "minReward" => 60_000, "maxReward" => 100_000 }
+            }
+          }
+        }.to_json
+      ],
+      "https://api.standoff365.com/api/bug-bounty/program/scope?program_id=10&sort=severity" => [
+        200,
+        [{ "programId" => 10, "severity" => "critical", "appTypeName" => "Domain", "scope" => "demo.example" }].to_json
+      ],
+      "https://bugbounty.standoff365.com/_next/data/#{so_build}/en-US/programs/gated-so.json" => [
+        200,
+        {
+          "pageProps" => {
+            "program" => { "id" => 11, "name" => "Gated SO" },
+            "reward" => { "currency" => "rub", "onlyMaxPayment" => true, "critical" => { "minReward" => 0, "maxReward" => 50_000 } }
+          }
+        }.to_json
+      ]
+    }
+    so_http.define_singleton_method(:get) do |url, headers: {}|
+      st, body = so_responses.fetch(url) { raise "unexpected URL: #{url}" }
+      VdpAtlasScraper::HttpClient::Response.new(st, body, {})
+    end
+    so = VdpAtlasScraper::Platforms::Standoff365.new(http: so_http)
+    so_progs = so.scrape
+    assert_equal 2, VdpAtlasScraper::Platforms::Standoff365.schema_version
+    so_open = so_progs.find { |p| p["id"] == "standoff365-10" }
+    assert_equal "2024-01-01T00:00:00Z", so_open.dig("platform_data", "published_at")
+    assert_equal [643], so_open.dig("platform_data", "allowed_countries")
+    assert_equal 4.8, so_open.dig("platform_data", "rating", "value")
+    refute so_open.dig("platform_data", "vendor").key?("description")
+    assert_equal 3600.5, so_open.dig("platform_data", "statistics", "avg_first_response_seconds")
+    assert_equal [{ "target" => "demo.example", "type" => "Domain", "severity" => "critical" }], so.scopes_by_id["standoff365-10"]["in_scope"]
+    refute so.scopes_by_id.key?("standoff365-11")
+
+    # 4. IssueHunt: platform_data, firstActivated normalized, vrts preserved, scope_group_id in sidecar, empty scope omitted
+    ih_http = Object.new
+    ih_payload = {
+      "page" => 1, "perPage" => 200, "total" => 2,
+      "data" => [
+        {
+          "id" => "aaaa-1111", "slug" => "demo-ih", "name" => "Bug Bounty",
+          "type" => "bounty", "visibility" => "public",
+          "activated" => true, "frozen" => false, "deleted" => false,
+          "firstActivated" => "Thu Jul 06 2023 08:47:16 GMT+0000 (Coordinated Universal Time)",
+          "cvssVersion" => "v3.1", "replySpeed" => 86_400, "newReportsNb" => 2,
+          "creditSystem" => nil,
+          "organization" => { "id" => "org-1", "name" => "DemoCo", "bountyApproved" => true },
+          "rewards" => {
+            "criticalityRewards" => { "high" => { "from" => 5000, "to" => 30_000 } },
+            "vrts" => [{ "criticality" => "medium", "from" => 1000, "to" => 5000 }]
+          },
+          "scopeGroups" => [
+            {
+              "id" => "sg-1", "type" => ["domain"], "identifier" => "app.demo.jp",
+              "scopes" => [{ "id" => "s-1", "criticality" => "flex", "vrtId" => nil }]
+            }
+          ]
+        },
+        {
+          "id" => "bbbb-2222", "slug" => "empty-ih", "name" => "Empty VDP",
+          "type" => "vdp", "visibility" => "application",
+          "activated" => true, "frozen" => false, "deleted" => false,
+          "firstActivated" => nil, "cvssVersion" => "v4", "replySpeed" => nil, "newReportsNb" => 0,
+          "creditSystem" => nil,
+          "organization" => { "id" => "org-2", "name" => "EmptyCo", "bountyApproved" => false },
+          "rewards" => nil,
+          "scopeGroups" => []
+        }
+      ]
+    }.to_json
+    ih_http.define_singleton_method(:get) { |_url, headers: {}| VdpAtlasScraper::HttpClient::Response.new(200, ih_payload, {}) }
+    ih = VdpAtlasScraper::Platforms::Issuehunt.new(http: ih_http)
+    ih_progs = ih.scrape
+    assert_equal 2, VdpAtlasScraper::Platforms::Issuehunt.schema_version
+    ih_p1 = ih_progs.find { |p| p["id"] == "issuehunt-aaaa-1111" }
+    assert_equal "2023-07-06T08:47:16Z", ih_p1.dig("platform_data", "first_activated_at")
+    assert_equal 86_400, ih_p1.dig("platform_data", "reply_speed")
+    assert_equal 2, ih_p1.dig("platform_data", "new_reports_count")
+    assert_equal true, ih_p1.dig("platform_data", "organization_bounty_approved")
+    assert_equal [{ "criticality" => "medium", "from" => 1000, "to" => 5000 }], ih_p1.dig("platform_data", "rewards", "vrts")
+    assert_equal [{ "target" => "app.demo.jp", "type" => "domain", "scope_group_id" => "sg-1" }], ih.scopes_by_id["issuehunt-aaaa-1111"]["in_scope"]
+    refute ih.scopes_by_id.key?("issuehunt-bbbb-2222")
+
+    # Cross-repo validation against vdp-atlas validate_platforms.py when checkout is available
+    atlas_dir = ENV["ATLAS_REPO_DIR"] || File.expand_path("../../vdp-atlas", __dir__)
+    validator = File.join(atlas_dir, "scripts", "validate_platforms.py")
+    if File.file?(validator)
+      Dir.mktmpdir do |tmp|
+        plat_dir = File.join(tmp, "platforms")
+        scopes_dir = File.join(plat_dir, "scopes")
+        FileUtils.mkdir_p(scopes_dir)
+        countries = File.join(atlas_dir, "data", "countries.json")
+        FileUtils.cp(countries, File.join(tmp, "countries.json")) if File.file?(countries)
+        synced_at = "2026-12-29"
+        {
+          "immunefi" => [im_progs, im.scopes_by_id],
+          "hackenproof" => [hp_progs, hp.scopes_by_id],
+          "standoff365" => [so_progs, so.scopes_by_id],
+          "issuehunt" => [ih_progs, ih.scopes_by_id]
+        }.each do |plat, (progs, sby)|
+          File.write(
+            File.join(plat_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "programs" => progs }) + "\n"
+          )
+          clean_scopes = {}
+          progs.each do |pr|
+            pid = pr["id"]
+            next if pr["scope_in_count"].nil? && pr["scope_out_count"].nil?
+
+            clean_scopes[pid] = VdpAtlasScraper::Model.clean_scope_entry(sby.fetch(pid))
+          end
+          File.write(
+            File.join(scopes_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "scopes" => clean_scopes }) + "\n"
+          )
+        end
+        ok = system("python3", validator, tmp)
+        assert ok, "vdp-atlas validate_platforms.py failed on batch 1 adapter fixtures"
+      end
+    end
+  end
 end

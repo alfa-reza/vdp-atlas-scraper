@@ -1435,12 +1435,14 @@ class TestScraperRegressions < Minitest::Test
     pages = {
       "https://whitehub.net/programs" => ['<a href="/programs/good-prog">Good</a><a href="/programs/paused-prog">Paused</a><a href="/programs/closed-prog">Closed</a><a href="/programs/bad-prog">Bad</a>', 200],
       "https://whitehub.net/en/programs" => ["", 200],
-      "https://whitehub.net/programs/good-prog" => ["<html><title>Good Prog | WhiteHub</title><body><p>1.000.000 VND</p></body></html>", 200],
+      "https://whitehub.net/en/programs/good-prog" => ["<html><title>Good Prog | WhiteHub</title><body><p>1.000.000 VND</p></body></html>", 200],
       "https://whitehub.net/en/programs/good-prog/targets" => ["<html><body></body></html>", 200],
-      "https://whitehub.net/programs/paused-prog" => ["<html><title>Paused Prog | WhiteHub</title><body><p>program paused</p><p>1.000.000 VND</p></body></html>", 200],
+      "https://whitehub.net/en/programs/good-prog/bounty" => ["", 404],
+      "https://whitehub.net/en/programs/paused-prog" => ["<html><title>Paused Prog | WhiteHub</title><body><p>program paused</p><p>1.000.000 VND</p></body></html>", 200],
       "https://whitehub.net/en/programs/paused-prog/targets" => ["<html><body></body></html>", 200],
-      "https://whitehub.net/programs/closed-prog" => ["<html><title>Closed Prog | WhiteHub</title><body><p>program closed</p></body></html>", 200],
-      "https://whitehub.net/programs/bad-prog" => ["Forbidden", 403]
+      "https://whitehub.net/en/programs/paused-prog/bounty" => ["", 404],
+      "https://whitehub.net/en/programs/closed-prog" => ["<html><title>Closed Prog | WhiteHub</title><body><p>program closed</p></body></html>", 200],
+      "https://whitehub.net/en/programs/bad-prog" => ["Forbidden", 403]
     }
     wh.define_singleton_method(:fetch) { |url| pages.fetch(url) }
 
@@ -2857,6 +2859,334 @@ class TestScraperRegressions < Minitest::Test
         end
         ok = system("python3", validator, tmp)
         assert ok, "vdp-atlas validate_platforms.py failed on bugbase/bugbountych adapter fixtures"
+      end
+    end
+  end
+
+  def test_final_batch_emit_structured_data_and_validate_cross_repo
+    # --- GoBugFree ---
+    gbf = VdpAtlasScraper::Platforms::GoBugFree.new
+    gbf_list = <<~HTML
+      <a href="https://app.gobugfree.com/public/engagements/acme/main">Acme</a>
+      <a href="https://app.gobugfree.com/public/engagements/acme/paused">Paused</a>
+      <a href="https://app.gobugfree.com/public/engagements/acme/closed">Closed</a>
+    HTML
+    gbf_main = <<~HTML
+      <html><head><title>Acme Switzerland | Acme | GObugfree.com</title></head>
+      <body data-public-engagement="acme/main">
+        <span class="gbf-badge gbf-badge-customer">Active</span>
+        <div class="gbf-program-hero-tags">
+          <span class="gbf-program-hero-tag">Acme AG</span>
+          <span class="gbf-program-hero-tag">Bug Bounty</span>
+          <span class="gbf-program-hero-tag">Public</span>
+          <span class="gbf-program-hero-tag" data-level-tag="identity">Requires: ID verification</span>
+        </div>
+        <div class="gbf-program-hero-stats">
+          <div><div class="gbf-program-hero-stat-value">1</div><div class="gbf-program-hero-stat-label">Assets in Scope</div></div>
+          <div><div class="gbf-program-hero-stat-value">CHF 3,000</div><div class="gbf-program-hero-stat-label">Max Bounty</div></div>
+        </div>
+        <section data-program-scope>
+          <div data-program-scope-notes><div class="gbf-prose"><p><strong>Not in scope</strong></p><ul><li>Third-party vendors such as Gmail</li></ul></div></div>
+          <div>
+            <h3>In Scope</h3>
+            <div data-scope-asset="https://portal.acme.ch">
+              <span class="gbf-tag">Web</span>
+              <div data-scope-asset-description><div class="gbf-prose"><p>Customer portal</p></div></div>
+            </div>
+          </div>
+        </section>
+        <div data-bounty-table="CHF"><table><tbody>
+          <tr><td>Critical</td><td>9.0 - 10.0</td><td>CHF 2,000 - 3,000</td></tr>
+          <tr><td>Low</td><td>0.1 - 3.9</td><td>CHF 100 - 500</td></tr>
+        </tbody></table></div>
+        <section><h2>Legal Safe Harbor</h2><p>Good faith research is authorized.</p></section>
+      </body></html>
+    HTML
+    gbf_paused = gbf_main.sub("acme/main", "acme/paused").sub("Active", "Paused")
+    gbf_closed = gbf_main.sub("acme/main", "acme/closed").sub("Active", "Closed")
+    gbf_pages = {
+      "https://gobugfree.com/programs" => [gbf_list, 200],
+      "https://app.gobugfree.com/public/engagements/acme/main" => [gbf_main, 200],
+      "https://app.gobugfree.com/public/engagements/acme/paused" => [gbf_paused, 200],
+      "https://app.gobugfree.com/public/engagements/acme/closed" => [gbf_closed, 200]
+    }
+    gbf.define_singleton_method(:fetch) { |url| gbf_pages.fetch(url) }
+    gbf_progs = gbf.scrape
+    assert_equal 2, gbf_progs.length
+    gm = gbf_progs.find { |p| p["id"] == "gbf-acme-main" }
+    assert_equal "open", gm["submission_state"]
+    assert_equal "unknown", gm["safe_harbor"]
+    assert_equal 100, gm["reward_min"]
+    assert_equal 3000, gm["reward_max"]
+    assert_equal "CHF", gm["reward_currency"]
+    assert_equal 1, gm["scope_in_count"]
+    assert_equal 1, gm["scope_out_count"]
+    assert_equal "Bug Bounty", gm.dig("platform_data", "program_type")
+    assert_equal "identity", gm.dig("platform_data", "verification_level")
+    assert_equal "Third-party vendors such as Gmail", gbf.scopes_by_id["gbf-acme-main"]["out_of_scope"][0]["target"]
+    assert_equal "Customer portal", gbf.scopes_by_id["gbf-acme-main"]["in_scope"][0]["description"]
+    assert_equal "paused", gbf_progs.find { |p| p["id"] == "gbf-acme-paused" }["submission_state"]
+
+    # Legacy fallback retains non-HTTP out-of-scope entries
+    legacy_out, = gbf.send(:parse_scope, "ThirdParty - External SaaS vendor\nWeb - https://excluded.acme.ch", false)
+    assert_equal ["ThirdParty", "https://excluded.acme.ch"], legacy_out.map { |a| a["target"] }
+
+    # --- Bugbop ---
+    bb = VdpAtlasScraper::Platforms::Bugbop.new
+    bb_list = <<~HTML
+      <ol>
+        <li class="relative card"><h2><a href="/programs/11111111-1111-4111-8111-111111111111"><span></span>Alpha Corp</a></h2><a rel="noopener noreferrer" href="https://alpha.example">https://alpha.example</a></li>
+        <li class="relative card"><h2><a href="/programs/22222222-2222-4222-8222-222222222222"><span></span>Paused Bounty</a></h2><a rel="noopener noreferrer" href="https://paused.example">https://paused.example</a></li>
+      </ol>
+    HTML
+    bb_d1 = <<~HTML
+      <html><head><title>Alpha Corp</title></head><body>
+      <p class="text-xl font-bold text-gray-900">Alpha Corp</p>
+      <a class="relative truncate hover:underline" href="https://alpha.example">https://alpha.example</a>
+      <a href="/programs/11111111-1111-4111-8111-111111111111/reports/new">Report Bug</a>
+      <div><span>Access</span><span><span>Public</span></span></div>
+      <div><span>Bounty</span><span>$50 - $1200</span></div>
+      <div><span>Bounties Paid</span><span>6 (avg: $82)</span></div>
+      <div class="lexxy-content"><h3>In-Scope Assets</h3><ul><li>https://app.alpha.example</li></ul><h3>Out-of-Scope Assets</h3><ul><li>Third-party vendors</li></ul></div>
+      </body></html>
+    HTML
+    bb_d2 = <<~HTML
+      <html><head><title>Paused Bounty</title></head><body>
+      <p class="text-xl font-bold text-gray-900">Paused Bounty</p>
+      <a class="relative truncate hover:underline" href="https://paused.example">https://paused.example</a>
+      <a href="/users/sign_in">Request Access</a>
+      <div><span>Access</span><span><span>Restricted</span></span></div>
+      <div><span>Bounty</span><span>Paused</span></div>
+      <div><span>Bounties Paid</span><span>None</span></div>
+      <div class="lexxy-content"><h3>In-Scope Assets</h3><ul><li>https://app.paused.example</li></ul></div>
+      </body></html>
+    HTML
+    bb_pages = {
+      "https://bugbop.com/public-programs" => [bb_list, 200],
+      "https://bugbop.com/programs/11111111-1111-4111-8111-111111111111" => [bb_d1, 200],
+      "https://bugbop.com/programs/22222222-2222-4222-8222-222222222222" => [bb_d2, 200]
+    }
+    bb.define_singleton_method(:fetch) { |url| bb_pages.fetch(url) }
+    bb_progs = bb.scrape
+    assert_equal 2, bb_progs.length
+    bp1 = bb_progs.find { |p| p["id"] == "bugbop-11111111-1111-4111-8111-111111111111" }
+    assert_equal "$50 - $1200", bp1.dig("platform_data", "bounty_label")
+    assert_equal "cash", bp1.dig("platform_data", "bounty_status")
+    assert_equal 6, bp1.dig("platform_data", "bounties_paid_count")
+    assert_equal 82, bp1.dig("platform_data", "bounties_paid_avg")
+    assert_equal "USD", bp1.dig("platform_data", "bounties_paid_currency")
+    bp2 = bb_progs.find { |p| p["id"] == "bugbop-22222222-2222-4222-8222-222222222222" }
+    assert_equal "Paused", bp2.dig("platform_data", "bounty_label")
+    assert_equal "paused", bp2.dig("platform_data", "bounty_status")
+    assert_equal "Restricted", bp2.dig("platform_data", "access_label")
+    assert_equal "None", bp2.dig("platform_data", "bounties_paid_label")
+    assert_nil bp2.dig("platform_data", "bounties_paid_count")
+    assert_equal [], bb.scopes_by_id["bugbop-22222222-2222-4222-8222-222222222222"]["out_of_scope"]
+
+    # --- WhiteHub ---
+    wh = VdpAtlasScraper::Platforms::WhiteHub.new
+    wh_list = <<~HTML
+      <html><head><script type="application/ld+json">
+      {"@context":"https://schema.org","@graph":[{"@type":"ItemList","itemListElement":[
+        {"@type":"ListItem","position":2,"url":"https://whitehub.net/en/programs/locker","name":"Locker Password Manager"}
+      ]}]}
+      </script></head><body><a href="/en/programs/locker">Locker</a></body></html>
+    HTML
+    wh_detail = <<~HTML
+      <html><head><title>Locker Password Manager | WhiteHub</title>
+      <script type="application/ld+json">
+      {"@context":"https://schema.org","@graph":[{"@type":"WebPage","inLanguage":"en","primaryImageOfPage":{"url":"https://s.cystack.net/org/x/logo.png"}}]}
+      </script></head><body>
+      <div class="program-company">CyStack</div>
+      <div class="program-badges-row"><span class="badge-pill"><span class="badge-label">Public</span></span><span class="badge-pill badge-brand"><span>Managed by WhiteHub</span></span></div>
+      <div class="stat-line"><span class="stat-label">Reward range</span><span class="stat-val">Points - 100 USD</span></div>
+      <div class="stat-line"><span class="stat-label">Accepted reports</span><span class="stat-val">116</span></div>
+      <div class="stat-line"><span class="stat-label">Rewarded reports</span><span class="stat-val">23</span></div>
+      </body></html>
+    HTML
+    wh_targets = <<~HTML
+      <table class="targets-table"><tbody>
+        <tr><td>*.locker.io</td><td>Website</td><td>In scope</td></tr>
+        <tr><td><a href="https://play.google.com/store/apps/details?id=com.cystack.locker">Android App</a></td><td>Android</td><td>In scope</td></tr>
+      </tbody></table>
+    HTML
+    wh_bounty = <<~HTML
+      <table class="bounty-table"><tbody>
+        <tr><td><span class="severity-badge">Critical</span></td><td><strong class="point-num">4</strong><div class="reward-money-item"><strong class="money-num">50</strong>-<strong class="money-num">100</strong><span class="currency-label">USD</span></div></td></tr>
+        <tr><td><span class="severity-badge">High</span></td><td><strong class="point-num">3</strong><div class="reward-money-item"><strong class="money-num">25</strong><span class="currency-label">USD</span></div></td></tr>
+      </tbody></table>
+    HTML
+    wh_pages = {
+      "https://whitehub.net/programs" => ["", 200],
+      "https://whitehub.net/en/programs" => [wh_list, 200],
+      "https://whitehub.net/en/programs/locker" => [wh_detail, 200],
+      "https://whitehub.net/en/programs/locker/targets" => [wh_targets, 200],
+      "https://whitehub.net/en/programs/locker/bounty" => [wh_bounty, 200]
+    }
+    wh.define_singleton_method(:fetch) { |url| wh_pages.fetch(url) }
+    wh_progs = wh.scrape
+    assert_equal 1, wh_progs.length
+    wp = wh_progs[0]
+    assert_equal 25, wp["reward_min"]
+    assert_equal 100, wp["reward_max"]
+    assert_equal "USD", wp["reward_currency"]
+    assert_equal true, wp["managed"]
+    assert_equal "CyStack", wp.dig("platform_data", "company_name")
+    assert_equal 2, wp.dig("platform_data", "listing_position")
+    assert_equal 116, wp.dig("platform_data", "accepted_reports")
+    assert_equal 23, wp.dig("platform_data", "rewarded_reports")
+    assert_equal 2, wp["scope_in_count"]
+    assert_equal "Android App", wh.scopes_by_id["wh-locker"]["in_scope"][1]["name"]
+    assert_equal "https://play.google.com/store/apps/details?id=com.cystack.locker", wh.scopes_by_id["wh-locker"]["in_scope"][1]["target"]
+
+    # --- RedStorm ---
+    rs = VdpAtlasScraper::Platforms::RedStorm.new
+    rs_list = <<~MD
+      # Public Program
+      [![](https://www.redstorm.io/customer/program/rswebapppltf/logo/v2)\\
+      **Bug Bounty RedStorm Web Application**\\
+      Rp0 - Rp2.000.000\\
+      Managed by RedStorm](https://www.redstorm.io/program/rswebapppltf)
+    MD
+    rs_detail = <<~MD
+      #### Bug Bounty RedStorm Web Application
+      RedStorm Information Security
+      Rp0 ~ Rp2.000.000Total reward
+      # SCOPE
+      Web: [https://www.redstorm.io](https://www.redstorm.io/).
+      # RULE OF THE GAME
+      - P1 - Critical
+      - P2 - High
+      - P1 - 100
+      - P2 - 50
+      - P1 - IDR 2,000,000 (+Points +T-Shirt)
+      - P2 - IDR 1,000,000 (+Points +T-Shirt)
+    MD
+    rs_mds = {
+      "https://www.redstorm.io/program" => rs_list,
+      "https://www.redstorm.io/program/rswebapppltf" => rs_detail
+    }
+    rs.define_singleton_method(:fetch_markdown) { |url| rs_mds.fetch(url) }
+    rs_progs = rs.scrape
+    assert_equal 1, rs_progs.length
+    rp = rs_progs[0]
+    assert_equal 0, rp["reward_min"]
+    assert_equal 2_000_000, rp["reward_max"]
+    assert_equal "IDR", rp["reward_currency"]
+    assert_equal "RedStorm Information Security", rp.dig("platform_data", "company_name")
+    assert_equal "Managed by RedStorm", rp.dig("platform_data", "managed_by")
+    assert_equal 2, rp.dig("platform_data", "reward_tiers").length
+
+    # Verify RedStorm fails clearly without FIRECRAWL_API_KEY
+    prev_key = ENV["FIRECRAWL_API_KEY"]
+    ENV["FIRECRAWL_API_KEY"] = ""
+    begin
+      rs_nokey = VdpAtlasScraper::Platforms::RedStorm.new
+      fake_http = Object.new
+      fake_http.define_singleton_method(:get) { |_u| Struct.new(:status, :body).new(403, "blocked") }
+      rs_nokey.instance_variable_set(:@http, fake_http)
+      err = assert_raises(RuntimeError) { rs_nokey.send(:fetch_markdown, "https://www.redstorm.io/program") }
+      assert_includes err.message, "FIRECRAWL_API_KEY"
+    ensure
+      ENV["FIRECRAWL_API_KEY"] = prev_key
+    end
+
+    # --- Secuna ---
+    sec = VdpAtlasScraper::Platforms::Secuna.new
+    sec_list = <<~MD
+      [Active\\
+      Secuna Sandbox![](https://platform.secuna.io/static/media/SecunaResponseChip.svg)\\
+      Public Program\\
+      Launched on Jul 27, 2026 9:06 AM\\
+      Open to All\\
+      Assets: CustomCMSAPI](https://platform.secuna.io/programs/e66b8aca-e96f-410a-85c6-47378d2b4a69)
+
+      [Active\\
+      Coins.ph Bug Bounty![](https://platform.secuna.io/static/media/SecunaHuntChip.svg)\\
+      Public Program\\
+      Launched on Aug 14, 2025 12:00 AM\\
+      Bounty Range: $10 - $5000\\
+      Open to All\\
+      Assets: AndroidiOSCustom](https://platform.secuna.io/programs/2e0268bb-33c6-4fca-968c-06eec165e372)
+
+      [Ended\\
+      BBP#d2b4d4f2![](https://platform.secuna.io/static/media/SecunaHuntChip.svg)\\
+      Protected Program\\
+      Launched on Invalid Date NaN, NaN 12:NaN AM\\
+      Bounty Range: $NaN - $NaN\\
+      Eligibility Rules Apply\\
+      Assets:](https://platform.secuna.io/programs/d2b4d4f2-65a0-4b7b-8dff-804bbe7ea66e)
+    MD
+    sec_detail = <<~MD
+      Coins.ph Bug BountySecuna Hunt
+      4
+      Total Reports Resolved
+      334
+      Hunters Joined
+      29
+      Hunters Participating
+      Open to AllAndroidiOSCustom Web App
+      | Technical Severity | Reward |
+      | --- | --- |
+      | Low (0.1 - 3.9) | $10.00 |
+      | Critical (9.0 - 10.0) | $5000.00 |
+      Safe Harbor
+      Prose section only.
+      Last updated on
+    MD
+    cards = sec.send(:parse_cards, sec_list)
+    assert_equal 3, cards.length
+    assert_nil cards[2][:launched_at]
+    assert_nil cards[2][:bounty_range_label]
+    sec_prog = sec.send(:map_program, cards[1], "https://platform.secuna.io/programs/#{cards[1][:uuid]}", sec_detail)
+    assert_equal "open", sec_prog["submission_state"]
+    assert_equal "unknown", sec_prog["safe_harbor"]
+    assert_nil sec_prog["scope_in_count"]
+    assert_nil sec_prog["scope_out_count"]
+    assert_equal "2025-08-14", sec_prog.dig("platform_data", "launched_at")
+    assert_equal "Secuna Hunt", sec_prog.dig("platform_data", "program_type_badge")
+    assert_equal 4, sec_prog.dig("platform_data", "total_reports_resolved")
+    assert_equal 334, sec_prog.dig("platform_data", "hunters_joined")
+    assert_equal 29, sec_prog.dig("platform_data", "hunters_participating")
+    assert_equal 2, sec_prog.dig("platform_data", "reward_tiers").length
+    assert_equal ["Custom Web App", "Android", "iOS"], sec_prog.dig("platform_data", "asset_types")
+
+    # Cross-repo validation against vdp-atlas validate_platforms.py
+    atlas_dir = ENV["ATLAS_REPO_DIR"] || File.expand_path("../../vdp-atlas", __dir__)
+    validator = File.join(atlas_dir, "scripts", "validate_platforms.py")
+    if File.file?(validator)
+      Dir.mktmpdir do |tmp|
+        plat_dir = File.join(tmp, "platforms")
+        scopes_dir = File.join(plat_dir, "scopes")
+        FileUtils.mkdir_p(scopes_dir)
+        countries = File.join(atlas_dir, "data", "countries.json")
+        FileUtils.cp(countries, File.join(tmp, "countries.json")) if File.file?(countries)
+        synced_at = "2026-12-29"
+        {
+          "gobugfree" => [gbf_progs, gbf.scopes_by_id],
+          "bugbop" => [bb_progs, bb.scopes_by_id],
+          "whitehub" => [wh_progs, wh.scopes_by_id],
+          "redstorm" => [rs_progs, rs.scopes_by_id],
+          "secuna" => [[sec_prog], sec.scopes_by_id]
+        }.each do |plat, (progs, sby)|
+          File.write(
+            File.join(plat_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "programs" => progs }) + "\n"
+          )
+          clean_scopes = {}
+          progs.each do |pr|
+            pid = pr["id"]
+            next if pr["scope_in_count"].nil? && pr["scope_out_count"].nil?
+
+            clean_scopes[pid] = VdpAtlasScraper::Model.clean_scope_entry(sby.fetch(pid))
+          end
+          File.write(
+            File.join(scopes_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "scopes" => clean_scopes }) + "\n"
+          )
+        end
+        ok = system("python3", validator, tmp)
+        assert ok, "vdp-atlas validate_platforms.py failed on final batch adapter fixtures"
       end
     end
   end

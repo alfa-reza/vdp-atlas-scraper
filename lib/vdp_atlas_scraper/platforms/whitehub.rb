@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require "uri"
 
 module VdpAtlasScraper
@@ -10,9 +11,14 @@ module VdpAtlasScraper
         "whitehub"
       end
 
+      def self.schema_version
+        2
+      end
+
       SLUG_RE = /href="(?:https:\/\/whitehub\.net)?(?:\/en)?\/programs\/([a-z0-9][a-z0-9\-]*)(?:[?#][^"]*)?"/
       PAGE_RE = /href="((?:https:\/\/whitehub\.net)?(?:\/en)?\/programs\?page=\d+(?:&amp;[^"]*)?)"/
       TITLE_RE = /<title[^>]*>(.*?)<\/title>/im
+      LD_JSON_RE = %r{<script\b[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>}im
       SCRIPT_RE = /<script\b[^>]*>.*?<\/script>/im
       STYLE_RE = /<style\b[^>]*>.*?<\/style>/im
       TAG_RE = /<[^>]+>/
@@ -22,7 +28,7 @@ module VdpAtlasScraper
       ENDED_PHRASE_RE = /\b((this|the) program (is|has been) (closed|ended)|program has (ended|closed)|chương trình đã (kết thúc|đóng))\b/i
       AMT_CURR_RE = /([0-9]+(?:[.,][0-9]+)*)\s*(USD|VND)\b/i
       CURR_AMT_RE = /\b(USD|VND)\s*([0-9]+(?:[.,][0-9]+)*)/i
-      RANGE_RE = /([0-9]+(?:[.,][0-9]+)*)\s*-\s*([0-9]+(?:[.,][0-9]+)*)\s*(USD|VND)\b/i
+      RANGE_RE = /([0-9]+(?:[.,][0-9]+)*)\s*[-–—]\s*([0-9]+(?:[.,][0-9]+)*)\s*(USD|VND)\b/i
       URL_RE = %r{https?://[^\s<>"{}|\^`\[\]]+}
       DOMAIN_TEXT_RE = /\b(\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+/i
       PACKAGE_TEXT_RE = /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/
@@ -30,10 +36,12 @@ module VdpAtlasScraper
       MOBILE_LABEL_RE = /\b(android|ios|mobile|package|bundle)\b/i
       THOUSAND_DOT_RE = /\A\d+(\.\d{3})+\z/
 
-      attr_reader :failed_ids
+      attr_reader :failed_ids, :scopes_by_id
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
+        @listing_meta = {}
         @http = HttpClient.new
         today = Time.now.utc.strftime("%Y-%m-%d")
         programs = []
@@ -59,7 +67,7 @@ module VdpAtlasScraper
 
       # Fetches the programs directory (and its /en twin) plus any
       # pagination pages linked from them, returning deduplicated slugs
-      # in first-seen order.
+      # in first-seen order and collecting ld+json ItemList metadata.
       def directory
         queue = [
           "https://whitehub.net/programs",
@@ -85,15 +93,16 @@ module VdpAtlasScraper
           end
           raise "whitehub: incomplete directory fetch #{page_url}: status #{status}" unless status == 200
 
-          page = body
-          page.scan(SLUG_RE) do |m|
+          extract_listing_ld_json(body)
+
+          body.scan(SLUG_RE) do |m|
             slug = m[0].to_s.strip.downcase
             next if slug.empty? || seen_slug[slug]
 
             seen_slug[slug] = true
             slugs << slug
           end
-          page.scan(PAGE_RE) do |m|
+          body.scan(PAGE_RE) do |m|
             href = html_unescape(m[0].to_s.strip)
             next if href.empty?
 
@@ -105,27 +114,106 @@ module VdpAtlasScraper
         slugs
       end
 
+      def extract_listing_ld_json(html)
+        @listing_meta ||= {}
+        each_ld_json_node(html) do |node|
+          next unless node["@type"] == "ItemList" && node["itemListElement"].is_a?(Array)
+
+          node["itemListElement"].each do |item|
+            next unless item.is_a?(Hash)
+
+            url = item["url"].to_s.strip
+            next unless (sm = url.match(%r{/programs/([a-z0-9][a-z0-9-]*)(?:[/?#]|$)}i))
+
+            slug = sm[1].downcase
+            pos = item["position"].is_a?(Integer) && item["position"].positive? ? item["position"] : nil
+            name = item["name"].to_s.strip
+            name = nil if name.empty?
+            existing = @listing_meta[slug]
+            # Prefer /en/ listing metadata when both locales expose the item.
+            if existing.nil? || (url.include?("/en/") && !existing[:url].to_s.include?("/en/"))
+              @listing_meta[slug] = {
+                position: pos,
+                name: name,
+                url: url.empty? ? nil : url
+              }
+            end
+          end
+        end
+      end
+
+      def extract_detail_ld_json(html)
+        language = nil
+        logo_url = nil
+        each_ld_json_node(html) do |node|
+          next unless node["@type"] == "WebPage"
+
+          lang = node["inLanguage"].to_s.strip
+          language ||= lang unless lang.empty?
+          img = node["primaryImageOfPage"]
+          if img.is_a?(Hash)
+            u = img["url"].to_s.strip
+            logo_url ||= u if valid_http_url?(u)
+          end
+        end
+        { language: language, logo_url: logo_url }
+      end
+
+      def each_ld_json_node(html)
+        html.to_s.scan(LD_JSON_RE) do |match|
+          parsed = begin
+            JSON.parse(match[0])
+          rescue JSON::ParserError
+            nil
+          end
+          next if parsed.nil?
+
+          nodes = []
+          if parsed.is_a?(Hash) && parsed["@graph"].is_a?(Array)
+            nodes.concat(parsed["@graph"])
+          elsif parsed.is_a?(Array)
+            nodes.concat(parsed)
+          elsif parsed.is_a?(Hash)
+            nodes << parsed
+          end
+          nodes.each { |n| yield n if n.is_a?(Hash) }
+        end
+      end
+
       # Fetches one program; returns nil only for programs intentionally
       # excluded (closed/ended/inactive). HTTP/parse/enrichment failures raise
       # so scrape records them in failed_ids.
-      def fetch_program(slug, today)
+      def fetch_program(slug, _today)
+        @scopes_by_id ||= {}
+        @listing_meta ||= {}
+
         detail_url = "https://whitehub.net/programs/#{slug}"
+        en_detail_url = "https://whitehub.net/en/programs/#{slug}"
         begin
-          body, status = fetch(detail_url)
+          body, status = fetch(en_detail_url)
         rescue StandardError => e
           raise "fetch program #{slug}: #{e.message}"
         end
         raise "fetch program #{slug}: status #{status}" unless status == 200
 
-        page = body
-        name = name_from_title(title_text(page))
+        name = name_from_title(title_text(body))
         raise "missing program name for #{slug}" if name.empty?
 
-        lines = visible_lines(page)
+        lines = visible_lines(body)
         return nil if closed?(lines)
 
-        submission_state = paused?(lines) ? "paused" : "open"
-        reward_max, reward_currency, has_reward = reward_from_text(visible_text(lines))
+        header = extract_detail_header(body)
+        if header[:status_label]&.match?(/\A(?:closed|ended|inactive|đã\s+kết\s+thúc|đã\s+đóng)\z/i)
+          return nil
+        end
+
+        submission_state = if header[:status_label]&.match?(/\A(?:paused|tạm\s+dừng)\z/i) || paused?(lines)
+                             "paused"
+                           else
+                             "open"
+                           end
+
+        ld_detail = extract_detail_ld_json(body)
 
         scope_in = []
         scope_out = []
@@ -136,7 +224,10 @@ module VdpAtlasScraper
           raise "fetch targets #{slug}: #{e.message}"
         end
         if tstatus == 200
-          scope_in, scope_out = parse_targets_table(visible_lines(tbody))
+          scope_in, scope_out = parse_targets_html(tbody)
+          if scope_in.empty? && scope_out.empty?
+            scope_in, scope_out = parse_targets_table(visible_lines(tbody))
+          end
         elsif tstatus != 404
           raise "fetch targets #{slug}: status #{tstatus}"
         end
@@ -144,26 +235,29 @@ module VdpAtlasScraper
         scope_in = merge_assets(scope_in, pol_in, scope_out)
         scope_out = merge_assets(scope_out, pol_out, scope_in)
 
-        unless has_reward
-          bounty_url = "https://whitehub.net/en/programs/#{slug}/bounty"
-          begin
-            bbody, bstatus = fetch(bounty_url)
-          rescue StandardError => e
-            raise "fetch bounty #{slug}: #{e.message}"
-          end
-          if bstatus == 200
-            amt, curr, ok = reward_from_bounty_text(visible_lines(bbody))
-            reward_max, reward_currency, has_reward = amt, curr, ok if ok
-          elsif bstatus != 404
-            raise "fetch bounty #{slug}: status #{bstatus}"
-          end
+        reward_tiers = []
+        bounty_url = "https://whitehub.net/en/programs/#{slug}/bounty"
+        begin
+          bbody, bstatus = fetch(bounty_url)
+        rescue StandardError => e
+          raise "fetch bounty #{slug}: #{e.message}"
+        end
+        if bstatus == 200
+          reward_tiers = parse_bounty_table_html(bbody)
+          bounty_min, bounty_max, bounty_curr, bounty_ok = reward_range_from_bounty_text(visible_lines(bbody))
+        elsif bstatus != 404
+          raise "fetch bounty #{slug}: status #{bstatus}"
+        else
+          bounty_min = bounty_max = nil
+          bounty_curr = ""
+          bounty_ok = false
         end
 
-        offers = has_reward && reward_max.positive?
-        # Emit whole-number rewards as integers without a trailing ".0".
-        reward_max = normalize_number(reward_max) if offers
-        reward_max = nil unless offers
-        reward_currency = nil unless offers
+        reward_min, reward_max, reward_currency, offers = derive_rewards(
+          reward_tiers: reward_tiers,
+          bounty_fallback: [bounty_min, bounty_max, bounty_curr, bounty_ok],
+          detail_text: visible_text(lines)
+        )
 
         targets = scope_in.map { |a| a["target"] }
         website = derive_website(scope_in)
@@ -174,8 +268,30 @@ module VdpAtlasScraper
           country_basis = "platform"
         end
 
+        pid = "wh-#{slug}"
+        listing = @listing_meta[slug] || {}
+
+        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
+
+        platform_data = {
+          "slug" => slug,
+          "company_name" => header[:company_name],
+          "visibility" => header[:visibility],
+          "status_label" => header[:status_label],
+          "managed_by_whitehub" => header[:managed_by_whitehub],
+          "reward_range_label" => header[:reward_range_label],
+          "accepted_reports" => header[:accepted_reports],
+          "rewarded_reports" => header[:rewarded_reports],
+          "listing_position" => listing[:position],
+          "listing_name" => listing[:name],
+          "listing_url" => listing[:url],
+          "language" => ld_detail[:language],
+          "logo_url" => ld_detail[:logo_url],
+          "reward_tiers" => reward_tiers
+        }
+
         Model.program(
-          id: "wh-#{slug}",
+          id: pid,
           platform: "whitehub",
           name: name,
           program_url: detail_url,
@@ -184,21 +300,202 @@ module VdpAtlasScraper
           country_basis: country_basis,
           org_type: OrgType.derive(targets, website: website),
           offers_bounties: offers,
-          reward_min: nil,
+          reward_min: reward_min,
           reward_max: reward_max,
           reward_currency: reward_currency,
           safe_harbor: "unknown",
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
           submission_state: submission_state,
-          managed: true
+          managed: !!header[:managed_by_whitehub],
+          platform_data: platform_data
         )
+      end
+
+      def extract_detail_header(html)
+        body_idx = html.index(/<body\b/i)
+        body = body_idx ? html[body_idx..] : html
+
+        company_m = body.match(/class="program-company"[^>]*>(.*?)<\/div>/m)
+        company_name = company_m ? clean_inline(company_m[1]) : nil
+
+        visibility = nil
+        status_label = nil
+        managed_by_whitehub = nil
+        badges_m = body.match(/class="program-badges-row"[^>]*>(.*?)<\/div>/m)
+        if badges_m
+          managed_by_whitehub = false
+          badge_texts = badges_m[1].scan(/<span[^>]*class="[^"]*\bbadge-(?:label|brand)\b[^"]*"[^>]*>(.*?)<\/span>/m).map { |m| clean_inline(m[0]) }.compact
+          if badge_texts.empty?
+            badge_texts = badges_m[1].scan(/<span[^>]*>(.*?)<\/span>/m).map { |m| clean_inline(m[0]) }.compact
+          end
+          badge_texts.each do |txt|
+            if txt.match?(/\A(?:managed\s+by\s+whitehub|quản\s+lý\s+bởi\s+whitehub)\z/i)
+              managed_by_whitehub = true
+            elsif txt.match?(/\A(?:public|private|invite[- ]?only|công\s+khai|riêng\s+tư)\z/i)
+              visibility ||= txt
+            elsif txt.match?(/\A(?:paused|ended|closed|inactive|tạm\s+dừng|đã\s+kết\s+thúc|đã\s+đóng)\z/i)
+              status_label ||= txt
+            end
+          end
+        end
+
+        reward_range_label = nil
+        accepted_reports = nil
+        rewarded_reports = nil
+        body.scan(/class="stat-line"[^>]*>.*?class="stat-label"[^>]*>(.*?)<\/span>\s*<span[^>]*class="stat-val"[^>]*>(.*?)<\/span>/m) do |lbl_raw, val_raw|
+          lbl = clean_inline(lbl_raw).to_s.downcase
+          val = clean_inline(val_raw)
+          next if val.nil?
+
+          if lbl.include?("reward range") || lbl.include?("trao thưởng") && !lbl.include?("báo cáo")
+            reward_range_label = val
+          elsif lbl.include?("accepted reports") || lbl.include?("báo cáo được chấp nhận")
+            digits = val.gsub(/[^0-9]/, "")
+            accepted_reports = digits.to_i unless digits.empty?
+          elsif lbl.include?("rewarded reports") || lbl.include?("báo cáo được trao thưởng")
+            digits = val.gsub(/[^0-9]/, "")
+            rewarded_reports = digits.to_i unless digits.empty?
+          end
+        end
+
+        {
+          company_name: company_name,
+          visibility: visibility,
+          status_label: status_label,
+          managed_by_whitehub: managed_by_whitehub,
+          reward_range_label: reward_range_label,
+          accepted_reports: accepted_reports,
+          rewarded_reports: rewarded_reports
+        }
+      end
+
+      def parse_bounty_table_html(html)
+        tbl_m = html.match(/<table[^>]*class="[^"]*\bbounty-table\b[^"]*"[^>]*>(.*?)<\/table>/m)
+        return [] unless tbl_m
+
+        tbody_m = tbl_m[1].match(/<tbody[^>]*>(.*?)<\/tbody>/m)
+        return [] unless tbody_m
+
+        tiers = []
+        tbody_m[1].scan(/<tr[^>]*>(.*?)<\/tr>/m) do |tr_inner|
+          row = tr_inner[0]
+          tds = row.scan(/<td[^>]*>(.*?)<\/td>/m).map { |m| m[0] }
+          sev_m = row.match(/class="[^"]*\bseverity-badge\b[^"]*"[^>]*>(.*?)<\/span>/m)
+          severity = sev_m ? clean_inline(sev_m[1]) : (tds[0] ? clean_inline(tds[0]) : nil)
+          next if severity.nil? || severity.empty?
+
+          reward_cell = tds[1] || row
+          points = nil
+          if (pt_m = reward_cell.match(/class="point-num"[^>]*>(.*?)<\/strong>/m))
+            p_val, p_ok = parse_amount(clean_inline(pt_m[1]))
+            points = normalize_number(p_val) if p_ok
+          end
+
+          reward_min = nil
+          reward_max = nil
+          currency = nil
+          money_idx = reward_cell.index(/class="reward-money-item"/m)
+          if money_idx
+            mhtml = reward_cell[money_idx..]
+            nums = mhtml.scan(/class="money-num"[^>]*>(.*?)<\/strong>/m).filter_map do |nm|
+              v, ok = parse_amount(clean_inline(nm[0]))
+              ok ? normalize_number(v) : nil
+            end
+            curr_m = mhtml.match(/class="currency-label"[^>]*>(.*?)<\/span>/m)
+            currency = curr_m ? clean_inline(curr_m[1])&.upcase : nil
+            if nums.length >= 2
+              reward_min = nums.min
+              reward_max = nums.max
+            elsif nums.length == 1
+              reward_min = nums[0]
+              reward_max = nums[0]
+            end
+          end
+
+          tiers << {
+            "severity" => severity,
+            "points" => points,
+            "reward_min" => reward_min,
+            "reward_max" => reward_max,
+            "currency" => currency
+          }
+        end
+        tiers
+      end
+
+      def parse_targets_html(html)
+        tbl_m = html.match(/<table[^>]*class="[^"]*\btargets-table\b[^"]*"[^>]*>(.*?)<\/table>/m)
+        return [[], []] unless tbl_m
+
+        tbody_m = tbl_m[1].match(/<tbody[^>]*>(.*?)<\/tbody>/m)
+        return [[], []] unless tbody_m
+
+        in_scope = []
+        out_scope = []
+        seen_in = {}
+        seen_out = {}
+
+        tbody_m[1].scan(/<tr[^>]*>(.*?)<\/tr>/m) do |tr_inner|
+          tds = tr_inner[0].scan(/<td[^>]*>(.*?)<\/td>/m).map { |m| m[0] }
+          next if tds.length < 3
+
+          name_cell = tds[0]
+          type_label = clean_inline(tds[1])
+          scope_label = norm_line(clean_inline(tds[2]).to_s)
+          is_in = scope_label == "in scope" || scope_label == "trong phạm vi"
+          is_out = scope_label == "out of scope" || scope_label == "ngoài phạm vi"
+          next unless is_in || is_out
+
+          href_m = name_cell.match(/href="([^"]+)"/i)
+          href = href_m ? html_unescape(href_m[1]).strip : nil
+          display_name = clean_inline(name_cell)
+          next if display_name.nil? && href.nil?
+
+          candidate = href && valid_http_url?(href) ? href : display_name
+          asset = classify_target(candidate, type_label, name: display_name)
+          next unless asset
+
+          key = "#{asset['target']}\x00#{asset['type']}"
+          if is_in && !seen_in[key]
+            seen_in[key] = true
+            in_scope << asset
+          elsif is_out && !seen_out[key]
+            seen_out[key] = true
+            out_scope << asset
+          end
+        end
+
+        [in_scope, out_scope]
+      end
+
+      def derive_rewards(reward_tiers:, bounty_fallback:, detail_text:)
+        cash_tiers = reward_tiers.select { |t| t["reward_max"]&.positive? && !t["currency"].to_s.empty? }
+        unless cash_tiers.empty?
+          max_tier = cash_tiers.max_by { |t| t["reward_max"] }
+          curr = max_tier["currency"]
+          same_curr = cash_tiers.select { |t| t["currency"] == curr }
+          mins = same_curr.filter_map { |t| t["reward_min"] if t["reward_min"]&.positive? }
+          maxs = same_curr.filter_map { |t| t["reward_max"] if t["reward_max"]&.positive? }
+          return [mins.min, maxs.max, curr, true]
+        end
+
+        b_min, b_max, b_curr, b_ok = bounty_fallback
+        if b_ok && b_max&.positive?
+          return [b_min ? normalize_number(b_min) : nil, normalize_number(b_max), b_curr, true]
+        end
+
+        d_max, d_curr, d_ok = reward_from_text(detail_text)
+        if d_ok && d_max.positive?
+          return [nil, normalize_number(d_max), d_curr, true]
+        end
+
+        [nil, nil, nil, false]
       end
 
       # Minimal HTML entity unescape (stdlib-only constraint excludes the
       # cgi library): named amp/lt/gt/quot/apos/nbsp plus numeric
-      # decimal/hex character references. Unknown entities are left as-is,
-      # matching Go's html.UnescapeString for unrecognized names.
+      # decimal/hex character references.
       def html_unescape(s)
         s.to_s.gsub(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);/) do
           entity = Regexp.last_match(1)
@@ -222,11 +519,24 @@ module VdpAtlasScraper
       end
 
       def codepoint_to_char(cp)
-        return "�" if cp.zero? || cp > 0x10FFFF || (0xD800..0xDFFF).include?(cp)
+        return "" if cp.zero? || cp > 0x10FFFF || (0xD800..0xDFFF).include?(cp)
 
         cp.chr(Encoding::UTF_8)
       rescue RangeError
-        "�"
+        ""
+      end
+
+      def clean_inline(html_fragment)
+        s = html_unescape(html_fragment.to_s.gsub(TAG_RE, " "))
+        s = s.tr("\u00A0", " ").split.join(" ").strip
+        s.empty? ? nil : s
+      end
+
+      def valid_http_url?(u)
+        u = u.to_s.strip
+        return false unless u.start_with?("http://", "https://")
+
+        !Country.raw_host_of(u).empty?
       end
 
       def title_text(html_str)
@@ -335,20 +645,29 @@ module VdpAtlasScraper
         [0.0, "", false]
       end
 
-      def reward_from_bounty_text(lines)
+      def reward_range_from_bounty_text(lines)
         text = lines.join(" ")
-        best = 0.0
+        best_hi = 0.0
+        best_lo = nil
         currency = ""
-        text.scan(RANGE_RE) do |_lo, hi, curr|
-          amt, ok = parse_amount(hi)
-          if ok && amt > best
-            best = amt
+        text.scan(RANGE_RE) do |lo_s, hi_s, curr|
+          hi, hi_ok = parse_amount(hi_s)
+          lo, lo_ok = parse_amount(lo_s)
+          if hi_ok && hi > best_hi
+            best_hi = hi
+            best_lo = lo_ok ? lo : nil
             currency = curr.upcase
           end
         end
-        return [best, currency, true] if best.positive? && !currency.empty?
+        return [best_lo, best_hi, currency, true] if best_hi.positive? && !currency.empty?
 
-        reward_from_text(text)
+        hi, curr, ok = reward_from_text(text)
+        ok ? [nil, hi, curr, true] : [nil, nil, "", false]
+      end
+
+      def reward_from_bounty_text(lines)
+        _lo, hi, curr, ok = reward_range_from_bounty_text(lines)
+        ok ? [hi, curr, true] : [0.0, "", false]
       end
 
       def normalize_number(n)
@@ -358,6 +677,7 @@ module VdpAtlasScraper
       def parse_amount(s)
         s = s.to_s.strip.gsub(",", "")
         return [0.0, false] if s.empty?
+
         s = s.gsub(".", "") if s.match?(THOUSAND_DOT_RE)
         begin
           n = Float(s)
@@ -395,7 +715,7 @@ module VdpAtlasScraper
             i += 1
             next
           end
-          asset = classify_target(lines[i], lines[i + 1])
+          asset = classify_target(lines[i], lines[i + 1], name: lines[i])
           if asset
             key = "#{asset['target']}\x00#{asset['type']}"
             if is_in && !seen_in[key]
@@ -412,22 +732,27 @@ module VdpAtlasScraper
         [in_scope, out_scope]
       end
 
-      def classify_target(target, type_label)
+      def classify_target(target, type_label, name: nil)
         t = target.to_s.strip.sub(/[.,;:]+\z/, "")
         return nil if t.empty?
+
+        tl = type_label.to_s.strip
+        tl = nil if tl.empty?
+        nm = name.to_s.strip
+        nm = t if nm.empty?
 
         lower = t.downcase
         if lower.start_with?("http://") || lower.start_with?("https://")
           cleaned = clean_url(t)
           return nil if Country.raw_host_of(cleaned).empty?
 
-          return Model.asset(cleaned, "web")
+          return Model.asset(cleaned, "web", name: nm, type_label: tl)
         end
-        if type_label.to_s.match?(MOBILE_LABEL_RE) && looks_like_package_id?(t)
-          return Model.asset(t, "mobile")
+        if tl.to_s.match?(MOBILE_LABEL_RE) && looks_like_package_id?(t)
+          return Model.asset(t, "mobile", name: nm, type_label: tl)
         end
         if t.match?(BARE_DOMAIN_RE)
-          return Model.asset(t.downcase, "domain")
+          return Model.asset(t.downcase, "domain", name: nm, type_label: tl)
         end
 
         nil
@@ -493,7 +818,7 @@ module VdpAtlasScraper
           cleaned = clean_url(u)
           next if cleaned.empty? || Country.raw_host_of(cleaned).empty?
 
-          assets = append_asset(assets, Model.asset(cleaned, "web"))
+          assets = append_asset(assets, Model.asset(cleaned, "web", name: cleaned, type_label: nil))
         end
         rest = line.gsub(URL_RE, " ")
 
@@ -502,7 +827,7 @@ module VdpAtlasScraper
             tok = Regexp.last_match(0)
             next unless looks_like_package_id?(tok)
 
-            assets = append_asset(assets, Model.asset(tok, "mobile"))
+            assets = append_asset(assets, Model.asset(tok, "mobile", name: tok, type_label: nil))
             rest = rest.split(tok).join(" ")
           end
         end
@@ -512,7 +837,7 @@ module VdpAtlasScraper
           tok = tok.to_s.strip.sub(/[.,;:]+\z/, "")
           next unless tok.match?(BARE_DOMAIN_RE)
 
-          assets = append_asset(assets, Model.asset(tok.downcase, "domain"))
+          assets = append_asset(assets, Model.asset(tok.downcase, "domain", name: tok.downcase, type_label: nil))
         end
         assets
       end

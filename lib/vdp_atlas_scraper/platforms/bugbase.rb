@@ -1,67 +1,76 @@
 # frozen_string_literal: true
 
+require "json"
+require "time"
 require "uri"
 
 module VdpAtlasScraper
   module Platforms
-    # Scrapes public programs from bugbase.ai.
+    # Scrapes public programs from bugbase.ai using structured Next.js RSC
+    # JSON payloads and the public get-program-assets endpoint.
+    # Discovery stays scoped to the SSR /programs listing (20 programs) because
+    # later pages of /api/hacktivity contain placeholder/test submissions.
     class Bugbase
       def self.platform_name
         "bugbase"
       end
 
-      PROGRAM_JSON_RE = /\{"_id"\s*:\s*"/
-      IN_SCOPE_HEADER_RE = /\b(?<!not\s)(in-?scope|in scope|eligible targets|targets|what you can test)\b/i
-      OUT_SCOPE_HEADER_RE = /\b(out-?of-?scope|out of scope|what you cannot test|not in scope)\b/i
-      URL_RE = %r{https?://[^\s<>"{}|\^`\[\]]+}
-      BARE_DOMAIN_RE = /\b[a-z0-9.-]+\.[a-z]{2,}\b/
-      RSC_CHUNK_RE = /self\.__next_f\.push\(\[1\s*,\s*"((?:[^"\\]|\\.)*)"\]\)/
-      FILE_EXTS = %w[.js .css .json .png .jpg .jpeg .svg .ico .woff .woff2 .map .txt .md .gif .webp .mp4 .pdf].freeze
+      def self.schema_version
+        2
+      end
 
-      attr_reader :failed_ids
+      PROGRAM_JSON_RE = /\{"_id"\s*:\s*"/
+      DETAIL_JSON_RE = /\{"data"\s*:\s*\{"pid"\s*:\s*"/
+      RSC_CHUNK_RE = /self\.__next_f\.push\(\[1\s*,\s*"((?:[^"\\]|\\.)*)"\]\)/
+      LIST_URL = "https://bugbase.ai/programs"
+      ASSETS_API_BASE = "https://bugbase.ai/api/hacktivity/get-program-assets"
+      ASSETS_PER_PAGE = 100
+      MAX_ASSET_PAGES = 50
+      TIER_KEYS = %w[low medium high critical].freeze
+
+      attr_reader :failed_ids, :scopes_by_id
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         @http = HttpClient.new
-        today = Time.now.utc.strftime("%Y-%m-%d")
         programs = []
         seen_ids = {}
 
-        list_url = "https://bugbase.ai/programs"
-        begin
-          body, status = fetch(list_url)
-        rescue => e
+        body, status = begin
+          fetch(LIST_URL)
+        rescue StandardError => e
           raise "bugbase: fetch programs list: #{e.message}"
         end
         raise "bugbase: fetch programs list: status #{status}" unless status == 200
 
-        begin
-          blob = rsc_blob(body)
-        rescue => e
+        blob = begin
+          rsc_blob(body)
+        rescue StandardError => e
           raise "bugbase: parse programs list blob: #{e.message}"
         end
 
         find_program_objects(blob).each do |raw|
-          begin
-            prog, ok = parse_program(raw)
-          rescue => e
-            raise "bugbase: parse program #{raw}: #{e.message}"
-          end
+          list_obj = parse_json_object(raw)
+          next unless list_obj
+
+          prog, ok = normalize_list_program(list_obj)
           next unless ok
 
-          id = if prog[:username].nil? || prog[:username].empty?
-                 "bb-#{prog[:id_token]}"
+          id = if prog[:username].empty?
+                 "bb-#{prog[:native_id]}"
                else
                  "bb-#{prog[:username]}"
                end
-          next if seen_ids[id]
+          norm_id = Model.slugify(id)
+          next if seen_ids[norm_id]
 
-          seen_ids[id] = true
+          seen_ids[norm_id] = true
 
-          begin
-            program = detail(prog[:username].to_s, today, id, prog)
+          program = begin
+            build_program(prog, id)
           rescue StandardError => e
-            @failed_ids << Model.slugify(id)
+            @failed_ids << norm_id
             warn "bugbase: skipping #{prog[:username]}: #{e.class}: #{e.message}"
             next
           end
@@ -73,90 +82,80 @@ module VdpAtlasScraper
 
       private
 
-      # Extracts normalized fields from one raw program JSON object string.
-      # Returns [hash, true], or [hash, false] when a required field is
-      # missing or the program is private.
-      def parse_program(raw)
-        p = {
-          id_token: "", name: "", username: "", program_type: "",
-          is_private: false, is_managed: false,
-          bounty_low: "", bounty_medium: "", bounty_high: "", bounty_critical: ""
-        }
-        v = extract_field(raw, "_id")
-        return [p, false] if v.nil?
-        p[:id_token] = v
+      def normalize_list_program(obj)
+        native_id = presence(obj["_id"])
+        name = presence(obj["programName"])
+        username = presence(obj["programUsername"])
+        program_type = presence(obj["programType"])
+        return [nil, false] if native_id.nil? || name.nil? || username.nil? || program_type.nil?
+        return [nil, false] if obj["isPrivate"] == true
 
-        v = extract_field(raw, "programName")
-        return [p, false] if v.nil?
-        p[:name] = v
-
-        v = extract_field(raw, "programUsername")
-        return [p, false] if v.nil?
-        p[:username] = v
-
-        v = extract_field(raw, "programType")
-        return [p, false] if v.nil?
-        p[:program_type] = v
-
-        b = extract_bool(raw, "isPrivate")
-        p[:is_private] = b unless b.nil?
-        b = extract_bool(raw, "isManaged")
-        p[:is_managed] = b unless b.nil?
-
-        v = extract_field(raw, "low")
-        p[:bounty_low] = v unless v.nil?
-        v = extract_field(raw, "medium")
-        p[:bounty_medium] = v unless v.nil?
-        v = extract_field(raw, "high")
-        p[:bounty_high] = v unless v.nil?
-        v = extract_field(raw, "critical")
-        p[:bounty_critical] = v unless v.nil?
-
-        return [p, false] if p[:is_private]
-
-        [p, true]
+        [
+          {
+            native_id: native_id,
+            name: name,
+            username: username,
+            program_type: program_type,
+            raw: obj
+          },
+          true
+        ]
       end
 
-      def detail(username, today, id, parsed)
+      def build_program(prog, id)
+        username = prog[:username]
+        list_obj = prog[:raw]
         detail_url = "https://bugbase.ai/programs/#{URI.encode_www_form_component(username)}"
-        begin
-          body, status = fetch(detail_url)
-        rescue => e
-          raise "bugbase: fetch program #{username}: #{e.message}"
-        end
-        raise "bugbase: fetch program #{username}: status #{status}" unless status == 200
 
-        begin
-          blob = rsc_blob(body)
-        rescue => e
-          raise "bugbase: parse program #{username} blob: #{e.message}"
+        detail_body, detail_status = fetch(detail_url)
+        raise "bugbase: fetch program #{username}: status #{detail_status}" unless detail_status == 200
+
+        detail_blob = rsc_blob(detail_body)
+        detail_data = extract_detail_data(detail_blob)
+        raise "bugbase: missing structured detail payload for #{username}" unless detail_data
+
+        raw_assets = fetch_program_assets(username)
+        scope_groups = detail_data["scopeGroups"].is_a?(Array) ? detail_data["scopeGroups"] : Array(list_obj["scopeGroups"])
+        scope_in, scope_out, total_refs = resolve_scope_assets(scope_groups, raw_assets)
+
+        # Keep scope counts honest: if scopeGroups reference asset IDs but none
+        # resolve via the public assets API, emit null counts and omit sidecar.
+        if total_refs.positive? && scope_in.empty? && scope_out.empty?
+          scope_in_count = nil
+          scope_out_count = nil
+        else
+          scope_in_count = scope_in.length
+          scope_out_count = scope_out.length
         end
 
-        scope_in, scope_out = parse_scope(blob)
-        scope_in = filter_assets(scope_in)
-        scope_out = filter_assets(scope_out)
-        # If a target appears in both sections, treat the explicit exclusion as authoritative.
-        out_set = {}
-        scope_out.each { |a| out_set[a["target"]] = true }
-        scope_in = scope_in.reject { |a| out_set[a["target"]] }
+        public_currency = presence(detail_data["publicCurrency"])
+        offers, reward_min, reward_max, currency = bounty_info(list_obj, detail_data, scope_groups, public_currency)
+
+        if !scope_in_count.nil? || !scope_out_count.nil?
+          Model.record_scope(@scopes_by_id, id, scope_in, scope_out, has_reward_max: !reward_max.nil?)
+        end
+
         domains = scope_host_candidates(scope_in)
+        website = normalize_website(detail_data["programWebsite"]) || derive_website(scope_in)
 
-        website = derive_website(scope_in)
-
-        offers, reward_min, reward_max, currency = bounty_info(parsed)
-
-        derived = Country.derive(domains, website: website)
-        country_code = derived
+        country_code = Country.derive(domains, website: website)
         country_basis = "domain"
         if country_code == "GLOBAL"
           country_code = "IN"
           country_basis = "platform"
         end
 
+        is_accepting = pick_bool(detail_data, list_obj, "isAcceptingBugs")
+        submission_state = case is_accepting
+                           when false then "paused"
+                           when true then "open"
+                           end
+        is_managed = pick_bool(detail_data, list_obj, "isManaged")
+
         Model.program(
           id: id,
           platform: "bugbase",
-          name: parsed[:name],
+          name: prog[:name],
           program_url: detail_url,
           website: website,
           country_code: country_code,
@@ -167,36 +166,253 @@ module VdpAtlasScraper
           reward_max: reward_max,
           reward_currency: currency,
           safe_harbor: "unknown",
-          scope_in_count: scope_in.length,
-          scope_out_count: scope_out.length,
-          submission_state: "open",
-          managed: parsed[:is_managed]
+          scope_in_count: scope_in_count,
+          scope_out_count: scope_out_count,
+          submission_state: submission_state,
+          managed: !!is_managed,
+          platform_data: build_platform_data(prog, list_obj, detail_data, scope_groups, public_currency)
         )
       end
 
-      def bounty_info(p)
-        values = [p[:bounty_low], p[:bounty_medium], p[:bounty_high], p[:bounty_critical]]
-        offers = p[:program_type] == "bugbounty"
-        positives = []
-        values.each do |s|
-          begin
-            v = Float(s.to_s.strip)
-          rescue ArgumentError, TypeError
-            next
-          end
-          next unless v.positive?
+      def build_platform_data(prog, list_obj, detail_data, scope_groups, public_currency)
+        {
+          "native_id" => prog[:native_id],
+          "username" => prog[:username],
+          "program_type" => prog[:program_type],
+          "is_private" => bool_or_nil(list_obj["isPrivate"]),
+          "is_managed" => pick_bool(detail_data, list_obj, "isManaged"),
+          "is_visible" => bool_or_nil(list_obj["isVisible"]),
+          "is_accepting_bugs" => pick_bool(detail_data, list_obj, "isAcceptingBugs"),
+          "is_accepting_drafts" => bool_or_nil(detail_data["isAcceptingDrafts"]),
+          "is_blacklisted" => bool_or_nil(detail_data["isBlacklisted"]),
+          "non_target" => bool_or_nil(detail_data["nonTarget"]),
+          "campaign_active" => bool_or_nil(list_obj["campaignActive"]),
+          "labels" => string_array(list_obj["labels"]),
+          "created_at" => normalize_iso_utc(list_obj["createdAt"]),
+          "public_currency" => public_currency,
+          "min_bounty" => num_or_nil(list_obj["minBounty"]),
+          "max_bounty" => num_or_nil(list_obj["maxBounty"]),
+          "avg_bounty" => num_or_nil(list_obj["avgBounty"]),
+          "bounty_vals" => map_bounty_vals(detail_data["bountyVals"] || list_obj["bountyVals"]),
+          "additional_data" => map_additional_data(detail_data["programAdditionalData"]),
+          "scope_groups" => map_scope_groups(scope_groups)
+        }
+      end
 
-          positives << v
+      def map_bounty_vals(raw)
+        return nil unless raw.is_a?(Hash)
+
+        out = {}
+        TIER_KEYS.each do |tier|
+          out[tier] = num_or_nil(raw[tier])
+        end
+        out
+      end
+
+      def map_bounty_range(raw)
+        return nil unless raw.is_a?(Hash)
+
+        out = {}
+        TIER_KEYS.each do |tier|
+          entry = raw[tier]
+          out[tier] = if entry.is_a?(Hash)
+                        {
+                          "lower" => num_or_nil(entry["lower"]),
+                          "upper" => num_or_nil(entry["upper"])
+                        }
+                      end
+        end
+        out
+      end
+
+      def map_additional_data(raw)
+        return {} unless raw.is_a?(Array)
+
+        out = {}
+        raw.each do |entry|
+          next unless entry.is_a?(Hash)
+
+          key = presence(entry["key"])
+          next if key.nil?
+
+          out[key] = string_array(entry["value"])
+        end
+        out
+      end
+
+      def map_scope_groups(scope_groups)
+        Array(scope_groups).filter_map do |group|
+          next unless group.is_a?(Hash)
+
+          {
+            "id" => presence(group["_id"]),
+            "group_name" => presence(group["groupName"]),
+            "is_in_scope" => bool_or_nil(group["isInScope"]),
+            "group_labels" => string_array(group["groupLabels"]),
+            "rewards" => string_array(group["rewards"]),
+            "display" => presence(group["display"]),
+            "asset_count" => Array(group["assets"]).length,
+            "bounty_vals" => map_bounty_vals(group["bountyVals"]),
+            "bounty_range" => map_bounty_range(group["bountyRange"])
+          }
+        end
+      end
+
+      def fetch_program_assets(username)
+        assets_by_id = {}
+        page = 1
+        encoded = URI.encode_www_form_component(username)
+
+        while page <= MAX_ASSET_PAGES
+          url = "#{ASSETS_API_BASE}/#{encoded}?current_page=#{page}&limit=#{ASSETS_PER_PAGE}&search_term="
+          body, status = fetch(url, headers: { "Accept" => "application/json" })
+          raise "bugbase: fetch assets for #{username} page #{page}: status #{status}" unless status == 200
+
+          payload = JSON.parse(body)
+          raise "bugbase: invalid assets payload for #{username} page #{page}" unless payload.is_a?(Hash)
+
+          page_assets = Array(payload["assets"])
+          break if page_assets.empty?
+
+          added = 0
+          page_assets.each do |asset|
+            next unless asset.is_a?(Hash)
+
+            aid = presence(asset["_id"])
+            next if aid.nil? || assets_by_id.key?(aid)
+
+            assets_by_id[aid] = asset
+            added += 1
+          end
+
+          next_page = payload.dig("info", "next_page")
+          break if next_page.nil? || next_page.to_i <= page || added.zero?
+
+          page = next_page.to_i
+        end
+
+        assets_by_id
+      end
+
+      def resolve_scope_assets(scope_groups, assets_by_id)
+        in_raw = []
+        out_raw = []
+        total_refs = 0
+
+        Array(scope_groups).each do |group|
+          next unless group.is_a?(Hash)
+
+          group_id = presence(group["_id"])
+          is_in_scope = group["isInScope"] != false
+          asset_ids = Array(group["assets"])
+          total_refs += asset_ids.length
+
+          asset_ids.each do |aid|
+            raw_asset = assets_by_id[aid.to_s.strip]
+            next unless raw_asset
+
+            target = presence(raw_asset["url"])
+            next if target.nil?
+
+            asset_type = presence(raw_asset["assetType"]) || "other"
+            entry = Model.asset(target, asset_type, scope_group_id: group_id)
+            if is_in_scope
+              in_raw << entry
+            else
+              out_raw << entry
+            end
+          end
+        end
+
+        # Explicit exclusion wins if a target appears in both in-scope and out-of-scope groups.
+        out_seen = {}
+        scope_out = []
+        out_raw.each do |asset|
+          next if out_seen[asset["target"]]
+
+          out_seen[asset["target"]] = true
+          scope_out << asset
+        end
+
+        in_seen = {}
+        scope_in = []
+        in_raw.each do |asset|
+          target = asset["target"]
+          next if out_seen[target] || in_seen[target]
+
+          in_seen[target] = true
+          scope_in << asset
+        end
+
+        scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        [scope_in, scope_out, total_refs]
+      end
+
+      def bounty_info(list_obj, detail_data, scope_groups, public_currency)
+        program_type = presence(detail_data["programType"]) || presence(list_obj["programType"])
+        offers = program_type == "bugbounty"
+        positives = []
+
+        %w[minBounty maxBounty].each do |key|
+          val = positive_num(list_obj[key])
+          next unless val
+
+          positives << val
           offers = true
         end
+
+        Array(scope_groups).each do |group|
+          next unless group.is_a?(Hash) && group["isInScope"] != false
+
+          if Array(group["rewards"]).any? { |r| r.to_s.strip.casecmp("bounty").zero? }
+            offers = true
+          end
+
+          if group["bountyVals"].is_a?(Hash)
+            TIER_KEYS.each do |tier|
+              val = positive_num(group["bountyVals"][tier])
+              next unless val
+
+              positives << val
+              offers = true
+            end
+          end
+
+          if group["bountyRange"].is_a?(Hash)
+            TIER_KEYS.each do |tier|
+              entry = group["bountyRange"][tier]
+              next unless entry.is_a?(Hash)
+
+              %w[lower upper].each do |bound|
+                val = positive_num(entry[bound])
+                next unless val
+
+                positives << val
+                offers = true
+              end
+            end
+          end
+        end
+
+        if offers && positives.empty?
+          bvals = detail_data["bountyVals"].is_a?(Hash) ? detail_data["bountyVals"] : list_obj["bountyVals"]
+          if bvals.is_a?(Hash)
+            TIER_KEYS.each do |tier|
+              val = positive_num(bvals[tier])
+              positives << val if val
+            end
+          end
+        end
+
         return [offers, nil, nil, nil] if positives.empty?
 
-        # Emit whole-number rewards as integers without a trailing ".0".
-        [offers, normalize_number(positives.min), normalize_number(positives.max), "USD"]
+        currency = public_currency || "USD"
+        [offers, normalize_number(positives.min), normalize_number(positives.max), currency]
       end
 
       def normalize_number(n)
-        n == n.truncate ? n.to_i : n
+        n.is_a?(Float) && n == n.truncate ? n.to_i : n
       end
 
       # Concatenates RSC flight chunks and JSON-unescapes the payload
@@ -213,6 +429,27 @@ module VdpAtlasScraper
         raise "bugbase: no RSC flight chunks found" if chunks.empty?
 
         chunks.join("")
+      end
+
+      def extract_detail_data(blob)
+        m = DETAIL_JSON_RE.match(blob.to_s)
+        return nil unless m
+
+        chars = blob.chars
+        finish = find_object_end(chars, m.begin(0))
+        return nil if finish.negative?
+
+        parsed = parse_json_object(chars[m.begin(0)...finish].join)
+        return nil unless parsed && parsed["data"].is_a?(Hash)
+
+        parsed["data"]
+      end
+
+      def parse_json_object(raw)
+        parsed = JSON.parse(raw)
+        parsed.is_a?(Hash) ? parsed : nil
+      rescue JSON::ParserError
+        nil
       end
 
       def json_unescape(s)
@@ -267,7 +504,7 @@ module VdpAtlasScraper
         out
       end
 
-      # Returns raw JSON-like substrings for each program object in blob.
+      # Returns raw JSON object substrings for each program object in blob.
       def find_program_objects(blob)
         idxs = []
         blob.scan(PROGRAM_JSON_RE) { idxs << Regexp.last_match.begin(0) }
@@ -318,122 +555,6 @@ module VdpAtlasScraper
         -1
       end
 
-      def extract_field(raw, key)
-        re = Regexp.new("\"#{Regexp.escape(key)}\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-        m = re.match(raw.to_s)
-        return nil unless m
-
-        json_unescape(m[1])
-      end
-
-      def extract_bool(raw, key)
-        re = Regexp.new("\"#{Regexp.escape(key)}\"\\s*:\\s*(true|false)")
-        m = re.match(raw.to_s)
-        return nil unless m
-
-        m[1] == "true"
-      end
-
-      def parse_scope(blob)
-        out_match = OUT_SCOPE_HEADER_RE.match(blob)
-        out_start = out_match ? out_match.begin(0) : -1
-        out_header_end = out_match ? out_match.end(0) : -1
-
-        in_start = -1
-        in_header_end = -1
-        offset = 0
-        while (m = IN_SCOPE_HEADER_RE.match(blob, offset))
-          if out_match && m.begin(0) >= out_start && m.begin(0) < out_header_end
-            offset = out_header_end
-            next
-          end
-          in_start = m.begin(0)
-          in_header_end = m.end(0)
-          break
-        end
-
-        in_end = in_start >= 0 ? blob.length : -1
-        in_end = out_start if in_start >= 0 && out_start > in_start
-
-        out_end = out_start >= 0 ? blob.length : -1
-        out_end = in_start if out_start >= 0 && in_start > out_start
-
-        in_section = (in_start >= 0 && in_header_end < in_end) ? blob[in_header_end...in_end].strip : ""
-        out_section = (out_start >= 0 && out_header_end < out_end) ? blob[out_header_end...out_end].strip : ""
-
-        scope_in = in_section.empty? ? [] : extract_scope_assets(in_section)
-        scope_out = out_section.empty? ? [] : extract_scope_assets(out_section)
-        [scope_in, scope_out]
-      end
-
-      # Reports whether a dotted token is a filename or asset reference
-      # rather than a host (e.g. chunk-abc.js, styles.css).
-      def file_like?(w)
-        FILE_EXTS.any? { |ext| w.end_with?(ext) }
-      end
-
-      # Drops platform and asset-host noise from scope lists.
-      def filter_assets(assets)
-        out = []
-        assets.each do |a|
-          host = host_of_url(a["target"])
-          host = a["target"].to_s.downcase if host.empty?
-          next if host == "bugbase.ai" || host.end_with?(".bugbase.ai") ||
-                  host.end_with?(".amazonaws.com") || host == "amazonaws.com" ||
-                  host.end_with?(".cloudfront.net") || host.end_with?(".googleapis.com") ||
-                  host.end_with?(".gstatic.com") || host.end_with?(".w3.org")
-
-          out << a
-        end
-        out
-      end
-
-      def extract_scope_assets(text)
-        assets = []
-        targets = {}
-
-        remaining = text.gsub(URL_RE) do |u|
-          tgt = u.strip
-          tgt = tgt[0...-1] if tgt.end_with?(".")
-          if (i = tgt.index(")"))
-            tgt = tgt[0...i]
-          end
-          tgt = tgt.sub(/[.,;]+\z/, "")
-          if !tgt.empty? && !file_like?(tgt.downcase) &&
-             (tgt.start_with?("http://") || tgt.start_with?("https://")) &&
-             !targets[tgt] && !host_of_url(u).empty?
-            targets[tgt] = true
-            assets << Model.asset(tgt, "web")
-          end
-          " "
-        end
-
-        # Bare domains: words that look like hosts near scope prose; only
-        # add if not already present as a URL target.
-        remaining.downcase.scan(BARE_DOMAIN_RE) do |w0|
-          w = w0.strip
-          w = w[0...-1] if w.end_with?(".")
-          next if w.empty? || targets[w] || file_like?(w)
-
-          host = host_of_url("https://#{w}")
-          next if host.empty? || !host.include?(".")
-
-          targets[w] = true
-          assets << Model.asset(host, "web")
-        end
-
-        # Deduplicate by target.
-        seen = {}
-        dedup = []
-        assets.each do |a|
-          next if seen[a["target"]]
-
-          seen[a["target"]] = true
-          dedup << a
-        end
-        dedup
-      end
-
       def scope_host_candidates(scope_in)
         hosts = []
         seen = {}
@@ -449,20 +570,91 @@ module VdpAtlasScraper
 
       def derive_website(scope_in)
         candidates = scope_in.select { |a| a["target"].start_with?("http://", "https://") }
-        return nil if candidates.empty?
+        candidates.each do |cand|
+          host = host_of_url(cand["target"])
+          next if host.empty? || host == "bugbase.ai" || host.end_with?(".bugbase.ai")
 
-        host = host_of_url(candidates[0]["target"])
-        return nil if host.empty?
+          return "https://#{host}"
+        end
+        nil
+      end
 
-        "https://#{host}"
+      def normalize_website(raw)
+        val = presence(raw)
+        return nil if val.nil? || val.match?(/\s/)
+
+        val = "https://#{val}" unless val.match?(%r{\Ahttps?://}i)
+        uri = URI.parse(val)
+        return nil unless %w[http https].include?(uri.scheme&.downcase)
+        return nil if uri.userinfo && !uri.userinfo.empty?
+
+        host = uri.host.to_s
+        return nil if host.empty? || !host.include?(".")
+
+        val
+      rescue URI::InvalidURIError
+        nil
       end
 
       def host_of_url(s)
         Country.host_of(s)
       end
 
-      def fetch(url)
-        resp = @http.get(url)
+      def presence(value)
+        return nil if value.nil?
+
+        s = value.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(value)
+        [true, false].include?(value) ? value : nil
+      end
+
+      def pick_bool(primary, secondary, key)
+        val = bool_or_nil(primary[key])
+        return val unless val.nil?
+
+        bool_or_nil(secondary[key])
+      end
+
+      def string_array(value)
+        Array(value).filter_map { |v| presence(v) }
+      end
+
+      def num_or_nil(value)
+        return nil if value.nil? || value == true || value == false
+
+        num = case value
+              when Numeric
+                value
+              when String
+                s = value.strip
+                return nil if s.empty?
+
+                Float(s, exception: false)
+              end
+        return nil if num.nil? || (num.is_a?(Float) && !num.finite?)
+
+        normalize_number(num)
+      end
+
+      def positive_num(value)
+        num = num_or_nil(value)
+        num && num.positive? ? num : nil
+      end
+
+      def normalize_iso_utc(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
+      end
+
+      def fetch(url, headers: {})
+        resp = @http.get(url, headers: headers)
         body = resp.body.to_s.dup
         body.force_encoding("UTF-8")
         body = body.scrub unless body.valid_encoding?

@@ -1,39 +1,55 @@
 # frozen_string_literal: true
 
+require "date"
 require "json"
 require "time"
 
 module VdpAtlasScraper
   module Platforms
-    # SignalFisher scrapes public engagements from the Bug Bounty CH successor.
-    # SignalFisher scrapes public programs from bugbounty.ch (slug "bugbountych").
+    # SignalFisher scrapes public engagements from Bug Bounty CH (slug "bugbountych").
+    # Public SignalFisher API endpoints do not expose structured scope assets:
+    # /public/engagements/list reports scopesCount: 0 for all VDPs,
+    # /public/engagements?id=<id> returns scopes: [], and
+    # /public/engagements/public/list and /public/engagements/public?id=<id> omit scopes.
+    # Consequently, scope_in_count and scope_out_count stay null and scopes_by_id stays empty.
     class SignalFisher
       def self.platform_name
         "bugbountych"
       end
 
-      attr_reader :enrichment_skipped
+      def self.schema_version
+        2
+      end
 
-      # Fetches public engagements page by page (up to 100 pages), stopping
-      # after limit programs when limit > 0.
+      LIST_URL = "https://app.signalfisher.com/public/engagement/list"
+      VDP_LIST_API = "https://api-hacker.signalfisher.com/public/engagements/list"
+      BUG_BOUNTY_LIST_API = "https://api-hacker.signalfisher.com/public/engagements/public/list"
+
+      attr_reader :enrichment_skipped, :scopes_by_id
+
+      # Fetches public VDP engagements page by page (up to 100 pages) and
+      # public bug bounty programs from the unauthenticated JSON endpoint,
+      # falling back to Firecrawl markdown parsing only if the JSON endpoint fails.
       def scrape(limit: 0)
         @enrichment_skipped = false
+        @scopes_by_id = {}
         @http = HttpClient.new
         today = Time.now.utc.strftime("%Y-%m-%d")
         programs = []
+        seen_ids = {}
 
         seen_first = {}
         (1..100).each do |page|
-          url = "https://api-hacker.signalfisher.com/public/engagements/list?page=#{page}"
-          begin
-            body, status = fetch(url)
+          url = "#{VDP_LIST_API}?page=#{page}"
+          body, status = begin
+            fetch(url)
           rescue StandardError => e
             raise "bugbountych: fetch engagements page #{page}: #{e.message}"
           end
           raise "bugbountych: fetch engagements page #{page}: status #{status}" unless status == 200
 
-          begin
-            dir = JSON.parse(body)
+          dir = begin
+            JSON.parse(body)
           rescue JSON::ParserError => e
             raise "bugbountych: decode engagements page #{page}: #{e.message}"
           end
@@ -47,24 +63,39 @@ module VdpAtlasScraper
 
           seen_first[first_id] = true
           engagements.each do |eng|
-            program = map_engagement(eng, today)
+            program = map_engagement(eng)
             next if program.nil?
 
+            norm_id = Model.slugify(program["id"])
+            next if seen_ids[norm_id]
+
+            seen_ids[norm_id] = true
             programs << program
             return programs if limit.positive? && programs.length >= limit
           end
         end
+
         remaining = limit.positive? ? [limit - programs.length, 0].max : 0
         if !limit.positive? || remaining.positive?
-          programs.concat(firecrawl_bug_bounty_programs(today, remaining))
+          bb_programs = fetch_public_bug_bounty_programs(remaining, seen_ids)
+          if bb_programs.nil?
+            bb_programs = firecrawl_bug_bounty_programs(today, remaining)
+          end
+          bb_programs.each do |program|
+            norm_id = Model.slugify(program["id"])
+            next if seen_ids[norm_id]
+
+            seen_ids[norm_id] = true
+            programs << program
+            break if limit.positive? && programs.length >= limit
+          end
         end
         programs
       end
 
-      # The public API lists only vulnerability disclosure engagements.
-      # The rendered public list page also shows bug bounty programs;
-      # when FIRECRAWL_API_KEY is set, read them from that page.
-      def firecrawl_bug_bounty_programs(today, limit)
+      # Fallback parser for the rendered public list page when the public
+      # bug bounty JSON endpoint is unavailable and FIRECRAWL_API_KEY is set.
+      def firecrawl_bug_bounty_programs(_today, limit)
         key = ENV["FIRECRAWL_API_KEY"].to_s.strip
         if key.empty?
           @enrichment_skipped = true
@@ -76,38 +107,15 @@ module VdpAtlasScraper
         options = Firecrawl::Models::ScrapeOptions.new(
           formats: ["markdown"], wait_for: 5000, proxy: "stealth"
         )
-        doc = client.scrape("https://app.signalfisher.com/public/engagement/list", options)
+        doc = client.scrape(LIST_URL, options)
         md = doc.markdown.to_s
         if md.empty?
           @enrichment_skipped = true
           return []
         end
-        section = md.split("## Bug Bounty Programs").last.to_s
-        section = section.split("## Vulnerability Disclosure Programs").first.to_s
 
-        programs = []
-        section.scan(/^(.+)\n\nActive\n\nDetails\n\n\1\n\nActive\n\nDetails\n\nOrganization\n\n(.+)$/) do |name, _org|
-          programs << Model.program(
-            id: "bbch-#{Model.slugify(name)}",
-            platform: "bugbountych",
-            name: name.strip,
-            program_url: "https://app.signalfisher.com/public/engagement/list",
-            website: nil,
-            country_code: "CH",
-            country_basis: "platform",
-            org_type: "unknown",
-            offers_bounties: true,
-            reward_min: nil,
-            reward_max: nil,
-            reward_currency: nil,
-            safe_harbor: "unknown",
-            scope_in_count: nil,
-            scope_out_count: nil,
-            submission_state: "open",
-            managed: false
-          )
-          break if limit.positive? && programs.length >= limit
-        end
+        programs = parse_firecrawl_bug_bounty_cards(md)
+        programs = programs.first(limit) if limit.positive?
         if programs.empty?
           warn "bugbountych: firecrawl markdown did not match any bug bounty cards; preserving prior enriched records"
           @enrichment_skipped = true
@@ -119,11 +127,128 @@ module VdpAtlasScraper
         []
       end
 
+      def parse_firecrawl_bug_bounty_cards(md)
+        return [] unless md.to_s.include?("## Bug Bounty Programs")
+
+        section = md.to_s.split("## Bug Bounty Programs", 2).last.to_s
+        section = section.split("## Vulnerability Disclosure Programs", 2).first.to_s
+        blocks = section.split(/\n{2,}/).map(&:strip).reject(&:empty?)
+
+        programs = []
+        i = 0
+        while i + 5 < blocks.length
+          title = blocks[i]
+          status = blocks[i + 1]
+          if status != "Active"
+            i += 1
+            next
+          end
+
+          j = i + 2
+          j += 1 if blocks[j] == "Details"
+          if j + 1 < blocks.length && blocks[j] == title && blocks[j + 1] == status
+            j += 2
+            j += 1 if blocks[j] == "Details"
+          end
+
+          org_name = nil
+          launch_raw = nil
+          end_raw = nil
+
+          while j < blocks.length
+            label = blocks[j]
+            break if label == title
+
+            case label
+            when "Organization"
+              org_name = presence(blocks[j + 1])
+              j += 2
+            when "Launch date"
+              launch_raw = presence(blocks[j + 1])
+              j += 2
+            when "End date"
+              end_raw = presence(blocks[j + 1])
+              j += 2
+            else
+              break
+            end
+          end
+
+          if org_name || launch_raw || end_raw
+            native_id = Model.slugify(title)
+            programs << Model.program(
+              id: "bbch-#{native_id}",
+              platform: "bugbountych",
+              name: title,
+              program_url: LIST_URL,
+              website: nil,
+              country_code: "CH",
+              country_basis: "platform",
+              org_type: "unknown",
+              offers_bounties: true,
+              reward_min: nil,
+              reward_max: nil,
+              reward_currency: nil,
+              safe_harbor: "unknown",
+              scope_in_count: nil,
+              scope_out_count: nil,
+              submission_state: "open",
+              managed: false,
+              platform_data: {
+                "native_id" => native_id,
+                "organization_name" => org_name,
+                "state" => 1,
+                "type" => 0,
+                "start_date_time" => parse_card_date(launch_raw),
+                "end_date_time" => parse_card_date(end_raw),
+                "scopes_count" => nil
+              }
+            )
+            i = j
+          else
+            i += 1
+          end
+        end
+        programs
+      end
+
       private
 
+      def fetch_public_bug_bounty_programs(limit, seen_ids)
+        body, status = fetch(BUG_BOUNTY_LIST_API)
+        unless status == 200
+          warn "bugbountych: public bug bounty list returned status #{status}"
+          return nil
+        end
+
+        dir = JSON.parse(body)
+        unless dir.is_a?(Hash) && dir["engagements"].is_a?(Array)
+          warn "bugbountych: unexpected public bug bounty list payload"
+          return nil
+        end
+
+        programs = []
+        dir["engagements"].each do |eng|
+          program = map_engagement(eng)
+          next if program.nil?
+
+          norm_id = Model.slugify(program["id"])
+          next if seen_ids[norm_id]
+
+          programs << program
+          break if limit.positive? && programs.length >= limit
+        end
+        programs
+      rescue StandardError => e
+        warn "bugbountych: public bug bounty list fetch failed (#{e.class}: #{e.message})"
+        nil
+      end
+
       # Maps one engagement onto a Model.program hash, or nil when the
-      # engagement should be skipped (e.g. ended in the past).
-      def map_engagement(eng, today)
+      # engagement should be skipped (e.g. ended in the past or inactive).
+      def map_engagement(eng)
+        return nil unless eng.is_a?(Hash)
+
         end_date_time = eng["endDateTime"].to_s
         if end_date_time != ""
           begin
@@ -136,14 +261,17 @@ module VdpAtlasScraper
 
         return nil unless eng["state"] == 1
 
-        id = eng["id"].to_s
-        return nil if id.strip.empty?
+        id = presence(eng["id"])
+        return nil if id.nil?
+
+        org = eng["organization"].is_a?(Hash) ? eng["organization"] : {}
+        scopes_count = eng["scopesCount"].is_a?(Integer) && eng["scopesCount"] >= 0 ? eng["scopesCount"] : nil
 
         Model.program(
           id: "bbch-#{id}",
           platform: "bugbountych",
-          name: eng["title"].to_s,
-          program_url: "https://app.signalfisher.com/public/engagement/list",
+          name: eng["title"].to_s.strip,
+          program_url: LIST_URL,
           website: nil,
           country_code: "CH",
           country_basis: "platform",
@@ -156,12 +284,50 @@ module VdpAtlasScraper
           scope_in_count: nil,
           scope_out_count: nil,
           submission_state: submission_state_of(eng["state"]),
-          managed: true
+          managed: true,
+          platform_data: {
+            "native_id" => id,
+            "organization_name" => presence(org["name"]),
+            "state" => eng["state"].is_a?(Integer) ? eng["state"] : nil,
+            "type" => eng["type"].is_a?(Integer) ? eng["type"] : nil,
+            "start_date_time" => normalize_iso_utc(eng["startDateTime"]),
+            "end_date_time" => normalize_iso_utc(eng["endDateTime"]),
+            "scopes_count" => scopes_count
+          }
         )
       end
 
       def submission_state_of(state)
         state == 1 ? "open" : "closed"
+      end
+
+      def normalize_iso_utc(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
+      end
+
+      def parse_card_date(raw)
+        str = presence(raw)
+        return nil if str.nil? || str.casecmp("open ended").zero?
+
+        if (m = str.match(/\A(\d{2})-(\d{2})-(\d{4})\z/))
+          Date.new(m[3].to_i, m[2].to_i, m[1].to_i).strftime("%Y-%m-%dT00:00:00Z")
+        else
+          normalize_iso_utc(str)
+        end
+      rescue Date::Error, ArgumentError
+        nil
+      end
+
+      def presence(value)
+        return nil if value.nil?
+
+        s = value.to_s.strip
+        s.empty? ? nil : s
       end
 
       # GETs url through the paced client and returns [body, status];

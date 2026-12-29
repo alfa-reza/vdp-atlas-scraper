@@ -101,32 +101,76 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "VND", cur3
   end
 
-  def test_bugbase_not_in_scope_and_single_url_dedup_and_bounty_flag
+  def test_bugbase_structured_scope_exclusion_and_bounty_info
     bb = VdpAtlasScraper::Platforms::Bugbase.new
 
-    blob = <<~TEXT
-      In scope
-      https://example.com
+    scope_groups = [
+      {
+        "_id" => "sg-in",
+        "groupName" => "In Scope",
+        "isInScope" => true,
+        "assets" => %w[a1 a2 a_dup]
+      },
+      {
+        "_id" => "sg-out",
+        "groupName" => "Out of Scope",
+        "isInScope" => false,
+        "assets" => %w[a2 a3]
+      }
+    ]
+    assets_by_id = {
+      "a1" => { "_id" => "a1", "url" => "https://example.com", "assetType" => "web" },
+      "a2" => { "_id" => "a2", "url" => "https://excluded.example.com", "assetType" => "web" },
+      "a_dup" => { "_id" => "a_dup", "url" => "https://example.com", "assetType" => "web" },
+      "a3" => { "_id" => "a3", "url" => "https://admin.example.com", "assetType" => "api" }
+    }
 
-      Not in scope
-      https://excluded.example.com
-    TEXT
+    scope_in, scope_out, total_refs = bb.send(:resolve_scope_assets, scope_groups, assets_by_id)
+    assert_equal 5, total_refs
+    assert_equal [{ "target" => "https://example.com", "type" => "web", "scope_group_id" => "sg-in" }], scope_in
+    assert_equal(
+      [
+        { "target" => "https://admin.example.com", "type" => "api", "scope_group_id" => "sg-out" },
+        { "target" => "https://excluded.example.com", "type" => "web", "scope_group_id" => "sg-out" }
+      ],
+      scope_out
+    )
 
-    scope_in, scope_out = bb.send(:parse_scope, blob)
-    assert_equal ["https://example.com"], scope_in.map { |a| a["target"] }
-    assert_equal ["https://excluded.example.com"], scope_out.map { |a| a["target"] }
-
-    offers, r_min, r_max, cur = bb.send(:bounty_info, {
-      program_type: "bugbounty",
-      bounty_low: "",
-      bounty_medium: "",
-      bounty_high: "",
-      bounty_critical: ""
-    })
+    offers, r_min, r_max, cur = bb.send(
+      :bounty_info,
+      { "programType" => "bugbounty", "minBounty" => 0, "maxBounty" => 0 },
+      {},
+      [],
+      nil
+    )
     assert_equal true, offers
     assert_nil r_min
     assert_nil r_max
     assert_nil cur
+
+    # Stale top-level bountyVals on a VDP with zeroed scopeGroups must not advertise bounties
+    vdp_offers, vdp_min, vdp_max, vdp_cur = bb.send(
+      :bounty_info,
+      {
+        "programType" => "vdp",
+        "minBounty" => 0,
+        "maxBounty" => 0,
+        "bountyVals" => { "low" => "2.14", "medium" => "4.29", "high" => "6.73", "critical" => "11.02" }
+      },
+      { "programType" => "vdp" },
+      [
+        {
+          "isInScope" => true,
+          "rewards" => [],
+          "bountyVals" => { "low" => "0", "medium" => "0", "high" => "0", "critical" => "0" }
+        }
+      ],
+      "USD"
+    )
+    assert_equal false, vdp_offers
+    assert_nil vdp_min
+    assert_nil vdp_max
+    assert_nil vdp_cur
   end
 
   def test_secuna_scope_sections
@@ -2468,6 +2512,351 @@ class TestScraperRegressions < Minitest::Test
         end
         ok = system("python3", validator, tmp)
         assert ok, "vdp-atlas validate_platforms.py failed on batch 1 adapter fixtures"
+      end
+    end
+  end
+
+  def test_bugbase_and_signalfisher_emit_structured_data_and_validate_cross_repo
+    # --- BugBase ---
+    bb_list_item = {
+      "_id" => "6233757ccab0b23f48677544",
+      "programName" => "Demo Bounty",
+      "programUsername" => "demo-bounty",
+      "programType" => "bugbounty",
+      "isPrivate" => false,
+      "isManaged" => true,
+      "isVisible" => true,
+      "isAcceptingBugs" => true,
+      "campaignActive" => false,
+      "labels" => ["managed"],
+      "createdAt" => "2022-03-17T17:53:00.742Z",
+      "minBounty" => 100,
+      "maxBounty" => 500,
+      "avgBounty" => 212.5,
+      "bountyVals" => { "low" => "0", "medium" => "100", "high" => "250", "critical" => "500" },
+      "scopeGroups" => []
+    }
+    bb_unresolved_item = {
+      "_id" => "6233757ccab0b23f48677599",
+      "programName" => "Unresolved VDP",
+      "programUsername" => "unresolved-vdp",
+      "programType" => "vdp",
+      "isPrivate" => false,
+      "isManaged" => false,
+      "isVisible" => true,
+      "isAcceptingBugs" => false,
+      "campaignActive" => false,
+      "labels" => %w[upcoming self-managed],
+      "createdAt" => "2024-01-01T00:00:00.000Z",
+      "minBounty" => 0,
+      "maxBounty" => 0,
+      "avgBounty" => 0,
+      "bountyVals" => { "low" => "0", "medium" => "0", "high" => "0", "critical" => "0" },
+      "scopeGroups" => []
+    }
+    bb_private_item = bb_list_item.merge("_id" => "priv1", "programUsername" => "priv-prog", "isPrivate" => true)
+
+    list_payload = [bb_list_item, bb_unresolved_item, bb_private_item].map(&:to_json).join(",")
+    bb_list_html = %(<script>self.__next_f.push([1,#{list_payload.to_json}])</script>)
+
+    bb_detail_1 = {
+      "data" => {
+        "pid" => "6233757ccab0b23f48677544",
+        "programName" => "Demo Bounty",
+        "programUsername" => "demo-bounty",
+        "programWebsite" => "https://demo.example.in",
+        "programType" => "bugbounty",
+        "programPolicy" => "Prose policy that must never be emitted",
+        "publicCurrency" => "USD",
+        "isManaged" => true,
+        "isAcceptingBugs" => true,
+        "isAcceptingDrafts" => true,
+        "isBlacklisted" => false,
+        "nonTarget" => false,
+        "bountyVals" => { "low" => "0", "medium" => "100", "high" => "250", "critical" => "500" },
+        "programAdditionalData" => [
+          { "key" => "allowCollab", "value" => ["false"] },
+          { "key" => "assetEnvironments", "value" => ["AWS"] }
+        ],
+        "scopeGroups" => [
+          {
+            "_id" => "sg-1",
+            "groupName" => "In Scope Targets",
+            "isInScope" => true,
+            "groupLabels" => ["Production"],
+            "rewards" => ["bounty"],
+            "display" => "range",
+            "bountyVals" => { "low" => "0", "medium" => "100", "high" => "250", "critical" => "500" },
+            "bountyRange" => {
+              "low" => { "lower" => 0, "upper" => 0 },
+              "medium" => { "lower" => 100, "upper" => 200 },
+              "high" => { "lower" => 250, "upper" => 400 },
+              "critical" => { "lower" => 400, "upper" => 500 }
+            },
+            "assets" => %w[asset-in asset-missing]
+          },
+          {
+            "_id" => "sg-2",
+            "groupName" => "Out Of Scope Targets",
+            "isInScope" => false,
+            "groupLabels" => [],
+            "rewards" => [],
+            "display" => "value",
+            "assets" => ["asset-out"]
+          }
+        ]
+      }
+    }
+    bb_detail_2 = {
+      "data" => {
+        "pid" => "6233757ccab0b23f48677599",
+        "programName" => "Unresolved VDP",
+        "programUsername" => "unresolved-vdp",
+        "programWebsite" => "",
+        "programType" => "vdp",
+        "publicCurrency" => "USD",
+        "isManaged" => false,
+        "isAcceptingBugs" => false,
+        "isAcceptingDrafts" => true,
+        "isBlacklisted" => false,
+        "nonTarget" => true,
+        "bountyVals" => { "low" => "0", "medium" => "0", "high" => "0", "critical" => "0" },
+        "programAdditionalData" => [],
+        "scopeGroups" => [
+          {
+            "_id" => "sg-unres",
+            "groupName" => "Targets",
+            "isInScope" => true,
+            "groupLabels" => [],
+            "rewards" => [],
+            "display" => nil,
+            "assets" => %w[gone-1 gone-2]
+          }
+        ]
+      }
+    }
+
+    bb_pages = {
+      "https://bugbase.ai/programs" => [bb_list_html, 200],
+      "https://bugbase.ai/programs/demo-bounty" => [%(<script>self.__next_f.push([1,#{bb_detail_1.to_json.to_json}])</script>), 200],
+      "https://bugbase.ai/programs/unresolved-vdp" => [%(<script>self.__next_f.push([1,#{bb_detail_2.to_json.to_json}])</script>), 200],
+      "https://bugbase.ai/api/hacktivity/get-program-assets/demo-bounty?current_page=1&limit=100&search_term=" => [
+        {
+          "assets" => [
+            { "_id" => "asset-in", "url" => "https://app.demo.example.in", "assetType" => "web" },
+            { "_id" => "asset-out", "url" => "https://admin.demo.example.in", "assetType" => "api" }
+          ],
+          "info" => { "next_page" => -1, "total_items" => 2, "total_pages" => 1 }
+        }.to_json,
+        200
+      ],
+      "https://bugbase.ai/api/hacktivity/get-program-assets/unresolved-vdp?current_page=1&limit=100&search_term=" => [
+        { "assets" => [], "info" => { "next_page" => -1, "total_items" => 0, "total_pages" => 0 } }.to_json,
+        200
+      ]
+    }
+
+    bb = VdpAtlasScraper::Platforms::Bugbase.new
+    bb.define_singleton_method(:fetch) { |url, **_kw| bb_pages.fetch(url) }
+    bb_progs = bb.scrape
+    assert_equal 2, bb_progs.length
+    assert_equal [], bb.failed_ids
+
+    bb_p1 = bb_progs.find { |p| p["id"] == "bb-demo-bounty" }
+    bb_p2 = bb_progs.find { |p| p["id"] == "bb-unresolved-vdp" }
+    assert_equal "IN", bb_p1["country_code"]
+    assert_equal "domain", bb_p1["country_basis"]
+    assert_equal true, bb_p1["offers_bounties"]
+    assert_equal 100, bb_p1["reward_min"]
+    assert_equal 500, bb_p1["reward_max"]
+    assert_equal "USD", bb_p1["reward_currency"]
+    assert_equal 1, bb_p1["scope_in_count"]
+    assert_equal 1, bb_p1["scope_out_count"]
+    assert_equal "open", bb_p1["submission_state"]
+    assert_equal "2022-03-17T17:53:00Z", bb_p1.dig("platform_data", "created_at")
+    assert_equal({ "allowCollab" => ["false"], "assetEnvironments" => ["AWS"] }, bb_p1.dig("platform_data", "additional_data"))
+    assert_equal 2, bb_p1.dig("platform_data", "scope_groups", 0, "asset_count")
+    refute bb_p1["platform_data"].key?("program_policy")
+    assert_equal [{ "target" => "https://app.demo.example.in", "type" => "web", "scope_group_id" => "sg-1" }], bb.scopes_by_id["bb-demo-bounty"]["in_scope"]
+    assert_equal [{ "target" => "https://admin.demo.example.in", "type" => "api", "scope_group_id" => "sg-2" }], bb.scopes_by_id["bb-demo-bounty"]["out_of_scope"]
+
+    assert_equal "paused", bb_p2["submission_state"]
+    assert_nil bb_p2["scope_in_count"]
+    assert_nil bb_p2["scope_out_count"]
+    refute bb.scopes_by_id.key?("bb-unresolved-vdp")
+
+    # --- SignalFisher (bugbountych) ---
+    sf_pages = {
+      "https://api-hacker.signalfisher.com/public/engagements/list?page=1" => [
+        {
+          "engagements" => [
+            {
+              "id" => "11111111-1111-1111-1111-111111111111",
+              "title" => "Demo VDP",
+              "state" => 1,
+              "type" => 10,
+              "startDateTime" => "2025-03-07T07:53:00+00:00",
+              "endDateTime" => nil,
+              "organization" => { "name" => "Demo Org" },
+              "scopesCount" => 0
+            },
+            {
+              "id" => "99999999-9999-9999-9999-999999999999",
+              "title" => "Ended VDP",
+              "state" => 1,
+              "type" => 10,
+              "startDateTime" => "2020-01-01T00:00:00+00:00",
+              "endDateTime" => "2021-01-01T00:00:00+00:00",
+              "organization" => { "name" => "Old Org" },
+              "scopesCount" => 0
+            }
+          ]
+        }.to_json,
+        200
+      ],
+      "https://api-hacker.signalfisher.com/public/engagements/list?page=2" => [
+        { "engagements" => [] }.to_json,
+        200
+      ],
+      "https://api-hacker.signalfisher.com/public/engagements/public/list" => [
+        {
+          "engagements" => [
+            {
+              "id" => "22222222-2222-2222-2222-222222222222",
+              "title" => "Demo Bug Bounty",
+              "description" => "{\"ops\":[]}",
+              "state" => 1,
+              "type" => 0,
+              "startDateTime" => "2025-12-08T06:01:00+00:00",
+              "endDateTime" => nil,
+              "organization" => { "name" => "Swiss Org" }
+            },
+            {
+              "id" => "11111111-1111-1111-1111-111111111111",
+              "title" => "Duplicate VDP",
+              "state" => 1,
+              "type" => 10,
+              "startDateTime" => "2025-03-07T07:53:00+00:00",
+              "endDateTime" => nil,
+              "organization" => { "name" => "Demo Org" }
+            }
+          ]
+        }.to_json,
+        200
+      ]
+    }
+
+    sf = VdpAtlasScraper::Platforms::SignalFisher.new
+    sf.define_singleton_method(:fetch) { |url| sf_pages.fetch(url) }
+    sf_progs = sf.scrape
+    assert_equal 2, sf_progs.length
+    assert_equal false, sf.enrichment_skipped
+    assert_equal({}, sf.scopes_by_id)
+
+    sf_vdp = sf_progs.find { |p| p["id"] == "bbch-11111111-1111-1111-1111-111111111111" }
+    sf_bb = sf_progs.find { |p| p["id"] == "bbch-22222222-2222-2222-2222-222222222222" }
+    assert_equal false, sf_vdp["offers_bounties"]
+    assert_nil sf_vdp["scope_in_count"]
+    assert_nil sf_vdp["scope_out_count"]
+    assert_equal 0, sf_vdp.dig("platform_data", "scopes_count")
+    assert_equal "2025-03-07T07:53:00Z", sf_vdp.dig("platform_data", "start_date_time")
+    assert_equal true, sf_bb["offers_bounties"]
+    assert_equal "Swiss Org", sf_bb.dig("platform_data", "organization_name")
+    assert_nil sf_bb.dig("platform_data", "scopes_count")
+
+    # Verify updated Firecrawl fallback markdown parser handles live format (no Details line)
+    sample_md = <<~MD
+      # Public Programs
+
+      ## Bug Bounty Programs
+
+      VOTING E-Collecting
+
+      Active
+
+      VOTING E-Collecting
+
+      Active
+
+      Organization
+
+      Abraxas
+
+      Launch date
+
+      08-12-2025
+
+      End date
+
+      Open ended
+
+      E-Login
+
+      Active
+
+      E-Login
+
+      Active
+
+      Organization
+
+      Kanton St.Gallen
+
+      Launch date
+
+      08-12-2025
+
+      End date
+
+      31-12-2027
+
+      ## Vulnerability Disclosure Programs
+
+      Ignored VDP
+
+      Active
+    MD
+    parsed_cards = sf.parse_firecrawl_bug_bounty_cards(sample_md)
+    assert_equal 2, parsed_cards.length
+    assert_equal "VOTING E-Collecting", parsed_cards[0]["name"]
+    assert_equal "Abraxas", parsed_cards[0].dig("platform_data", "organization_name")
+    assert_equal "2025-12-08T00:00:00Z", parsed_cards[0].dig("platform_data", "start_date_time")
+    assert_nil parsed_cards[0].dig("platform_data", "end_date_time")
+    assert_equal "2027-12-31T00:00:00Z", parsed_cards[1].dig("platform_data", "end_date_time")
+
+    # Cross-repo validation against vdp-atlas validate_platforms.py
+    atlas_dir = ENV["ATLAS_REPO_DIR"] || File.expand_path("../../vdp-atlas", __dir__)
+    validator = File.join(atlas_dir, "scripts", "validate_platforms.py")
+    if File.file?(validator)
+      Dir.mktmpdir do |tmp|
+        plat_dir = File.join(tmp, "platforms")
+        scopes_dir = File.join(plat_dir, "scopes")
+        FileUtils.mkdir_p(scopes_dir)
+        countries = File.join(atlas_dir, "data", "countries.json")
+        FileUtils.cp(countries, File.join(tmp, "countries.json")) if File.file?(countries)
+        synced_at = "2026-12-29"
+        {
+          "bugbase" => [bb_progs, bb.scopes_by_id],
+          "bugbountych" => [sf_progs, sf.scopes_by_id]
+        }.each do |plat, (progs, sby)|
+          File.write(
+            File.join(plat_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "programs" => progs }) + "\n"
+          )
+          clean_scopes = {}
+          progs.each do |pr|
+            pid = pr["id"]
+            next if pr["scope_in_count"].nil? && pr["scope_out_count"].nil?
+
+            clean_scopes[pid] = VdpAtlasScraper::Model.clean_scope_entry(sby.fetch(pid))
+          end
+          File.write(
+            File.join(scopes_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 2, "platform" => plat, "synced_at" => synced_at, "scopes" => clean_scopes }) + "\n"
+          )
+        end
+        ok = system("python3", validator, tmp)
+        assert ok, "vdp-atlas validate_platforms.py failed on bugbase/bugbountych adapter fixtures"
       end
     end
   end

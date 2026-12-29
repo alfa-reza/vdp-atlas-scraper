@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "time"
 
 module VdpAtlasScraper
   module Platforms
@@ -61,11 +62,14 @@ module VdpAtlasScraper
             submission_state = "open"
             reward_min = positive_or_nil(item["bounty_reward_min"])
             reward_max = positive_or_nil(item["bounty_reward_max"])
+            bu = detail["business_unit"].is_a?(Hash) ? detail["business_unit"] : {}
+            bu_currency = bu["currency"].to_s.strip.upcase
+            bu_currency = nil if bu_currency.empty?
             reward_currency =
               if reward_min.nil? && reward_max.nil?
                 nil
               else
-                "EUR"
+                bu_currency || "EUR"
               end
 
             domains = []
@@ -114,7 +118,15 @@ module VdpAtlasScraper
               submission_state: submission_state,
               managed: item["managed"],
               platform_data: {
-                "slug" => slug
+                "slug" => slug,
+                "business_unit_name" => presence(bu["name"]),
+                "business_unit_slug" => presence(bu["slug"]),
+                "business_unit_currency" => bu_currency,
+                "country" => presence(item["country"]),
+                "activity_area" => presence(item["activity_area"]),
+                "gift" => bool_or_nil(detail["gift"]),
+                "hall_of_fame" => bool_or_nil(detail["hall_of_fame"]),
+                "last_update_at" => normalize_iso_utc(detail["last_update_at"] || item["last_update_at"])
               }
             )
 
@@ -138,6 +150,24 @@ module VdpAtlasScraper
 
       def positive_or_nil(value)
         positive?(value) ? value : nil
+      end
+
+      def presence(value)
+        s = value.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(value)
+        [true, false].include?(value) ? value : nil
+      end
+
+      def normalize_iso_utc(val)
+        str = val.to_s.strip
+        return nil if str.empty?
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
       end
 
       # GETs and decodes one program's scopes document.

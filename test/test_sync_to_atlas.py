@@ -558,7 +558,7 @@ class TestSyncToAtlas(unittest.TestCase):
                     "synced_at": "2026-12-11",
                     "scopes": {
                         "bc-ok": {
-                            "in_scope": [{"target": "ok.example", "type": "website"}],
+                            "in_scope": [{"target": "ok.example", "type": "website", "group_index": 0}],
                             "out_of_scope": [],
                         }
                     },

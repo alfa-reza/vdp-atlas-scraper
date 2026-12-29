@@ -175,6 +175,9 @@ module VdpAtlasScraper
 
         data = brief["data"] || {}
         brief_obj = data["brief"] || {}
+        eng_obj = data["engagement"] || {}
+        safe_harbor = safe_harbor_of(brief_obj["safeHarborStatus"])
+        submission_state = eng_obj["state"].to_s.strip == "in_progress_paused" ? "paused" : "open"
 
         slug = slug_of(brief_url)
         scope_in = []
@@ -190,8 +193,10 @@ module VdpAtlasScraper
             r_min, r_max, tiers = reward_range_details_of(group)
             unless tiers.empty?
               raw_gname = group["name"].to_s.strip
+              raw_gid = group["id"].to_s.strip
               reward_ranges << {
                 "group_index" => gidx,
+                "group_id" => raw_gid.empty? ? nil : raw_gid,
                 "group_name" => raw_gname.empty? ? nil : raw_gname,
                 "tiers" => tiers
               }
@@ -213,7 +218,7 @@ module VdpAtlasScraper
 
             cat = t["category"].to_s.strip.downcase
             cat = "other" if cat.empty?
-            asset = Model.asset(target, cat)
+            asset = Model.asset(target, cat, group_index: gidx)
             if in_scope
               scope_in << asset
               domains << target
@@ -242,10 +247,10 @@ module VdpAtlasScraper
           reward_min: reward_min,
           reward_max: reward_max,
           reward_currency: (reward_min.nil? && reward_max.nil?) ? nil : "USD",
-          safe_harbor: "unknown",
+          safe_harbor: safe_harbor,
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
-          submission_state: "open",
+          submission_state: submission_state,
           managed: true,
           platform_data: {
             "slug" => slug,
@@ -341,8 +346,18 @@ module VdpAtlasScraper
         [mins.min, maxs.max, tiers]
       end
 
+      def safe_harbor_of(sh)
+        return "unknown" unless sh.is_a?(Hash)
+
+        case sh["status"].to_s.strip.downcase
+        when "full" then "stated"
+        when "partial" then "partial"
+        else "unknown"
+        end
+      end
+
       def normalize_reward_num(val)
-        if val.is_a?(Float) && val.finite? && val == val.trunc
+        if val.is_a?(Float) && val.finite? && val == val.truncate
           val.to_i
         else
           val

@@ -160,7 +160,7 @@ module VdpAtlasScraper
 
       def normalize_number(val)
         return nil unless val.is_a?(Numeric)
-        return val.to_i if val.is_a?(Float) && val.finite? && val == val.trunc
+        return val.to_i if val.is_a?(Float) && val.finite? && val == val.truncate
 
         val
       end

@@ -33,6 +33,9 @@ Collects public program metadata and produces normalized JSON datasets for autom
 | [WhiteHub](https://whitehub.net/programs) | `whitehub` | — |
 | [YesWeHack](https://yeswehack.com/programs) | `yeswehack` | — |
 
+> [!NOTE]
+> The Firecrawl column only indicates whether Firecrawl is needed. Intigriti does not use Firecrawl; it optionally uses the official Researcher API when `INTIGRITI_PAT` is set.
+
 ## Usage
 
 Install dependencies and run the CLI:
@@ -52,7 +55,10 @@ CLI options:
 > [!IMPORTANT]
 > Use `--limit` for local testing only. Limited runs mark `<platform>.meta.json` with `"limited": true` and `"status": "partial"`, and are rejected by production synchronization.
 
-Optional environment variables are documented in [`.env.example`](.env.example).
+Optional environment variables are documented in [`.env.example`](.env.example). They must be exported in the process environment or configured in CircleCI (the CLI does not auto-load `.env`):
+
+- `FIRECRAWL_API_KEY` — required by Firecrawl-backed platforms (`secuna`, `redstorm` when gated) and used for optional Bug Bounty CH / SignalFisher enrichment.
+- `INTIGRITI_PAT` — optional Intigriti Researcher API personal access token. When set, Intigriti uses the official Researcher API and falls back to the legacy public scrape if the token is absent or the API fails.
 
 ## Output
 
@@ -63,7 +69,7 @@ Each successful scrape produces two files:
 | `<platform>.json` | Normalized program dataset |
 | `<platform>.meta.json` | Scrape integrity metadata used during synchronization |
 
-Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-hosted` (open/paused programs hosted on HackerOne) and `hackerone-external` (external directory references without scope/reward verification). Unknown fields remain `null`, `safe_harbor` is uniformly `"unknown"`, and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
+Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-hosted` (open/paused programs hosted on HackerOne) and `hackerone-external` (external directory references without scope/reward verification). Unknown fields remain `null`, `safe_harbor` defaults to `"unknown"` (Intigriti's official API may emit `"stated"` when a program explicitly provides a safe harbour), and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
 
 ## Testing & CI
 

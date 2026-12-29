@@ -99,14 +99,23 @@ module VdpAtlasScraper
             pid = Model.slugify("ywh-#{slug}")
             Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
+            platform_cc = presence(item["country"])&.upcase
+            if platform_cc && Country::VALID_CODES[platform_cc]
+              country_code = platform_cc
+              country_basis = "platform"
+            else
+              country_code = Country.derive(domains)
+              country_basis = "domain"
+            end
+
             program = Model.program(
               id: "ywh-#{slug}",
               platform: "yeswehack",
               name: item["title"].to_s,
               program_url: "https://yeswehack.com/programs/#{slug}",
               website: nil,
-              country_code: Country.derive(domains),
-              country_basis: "domain",
+              country_code: country_code,
+              country_basis: country_basis,
               org_type: OrgType.derive(domains),
               offers_bounties: positive?(item["bounty_reward_max"]),
               reward_min: reward_min,

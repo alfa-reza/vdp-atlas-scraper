@@ -177,7 +177,7 @@ module VdpAtlasScraper
         brief_obj = data["brief"] || {}
         eng_obj = data["engagement"] || {}
         safe_harbor = safe_harbor_of(brief_obj["safeHarborStatus"])
-        submission_state = eng_obj["state"].to_s.strip == "in_progress_paused" ? "paused" : "open"
+        submission_state = submission_state_of(eng_obj["state"])
 
         slug = slug_of(brief_url)
         scope_in = []
@@ -353,6 +353,14 @@ module VdpAtlasScraper
         when "full" then "stated"
         when "partial" then "partial"
         else "unknown"
+        end
+      end
+
+      def submission_state_of(raw_state)
+        case raw_state.to_s.strip
+        when "in_progress" then "open"
+        when "in_progress_paused" then "paused"
+        else nil
         end
       end
 

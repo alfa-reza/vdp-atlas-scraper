@@ -29,8 +29,8 @@ All measurements below were collected read-only against live endpoints on `2026-
 | Platform | Source Path | Raw Listed | Filtered Out (Reason) | Live Eligible / OK | Atlas Baseline (`synced_at`) | Baseline Scope In / Out |
 |---|---|---:|---|---:|---|---|
 | `hackerone-hosted` | GraphQL `teams` + `structured_scopes` | 590 | Excluded external, sandboxed, soft_launched, non-open/paused in query | 590 dir (286/590 scopes before RL) | 591 (`2026-12-27`) | 46,155 / 3,273 |
-| `hackerone-external` | GraphQL `teams(external_program:{})` | 5,583 | none | 5,583 (`total_count`) | 5,583 (`2026-12-27`) | 0 / 0 (omitted) |
-| `bugcrowd` | `engagements.json` + HTML + brief JSON | 518 (296 BB, 222 VDP) | 3 dummy slugs skipped | 487 briefs OK (23 no_ep, 5 err) | 515 (`2026-12-27`) | 5,542 / 1,504 (13 null) |
+| `hackerone-external` | GraphQL `teams(external_program:{})` | 5,583 | none | 5,583 (`total_count`) | 5,583 (`2026-12-12`) | 0 / 0 (omitted) |
+| `bugcrowd` | `engagements.json` + HTML + brief JSON | 518 (296 BB, 222 VDP) | 3 dummy slugs skipped | 487 briefs OK (23 no_ep, 5 err) | 515 (`2026-12-25`) | 5,542 / 1,504 (13 null) |
 | `intigriti` (API) | Researcher API `/v1/programs` + `/v1/programs/{id}` | 237 (160 Open, 77 Suspended; 180 Public, 35 Reg, 22 App) | 106 non-public/non-open; 13 TAC/2FA (3/3 sampled → HTTP 403) | 118 OK (0×403) | 122 (`2026-12-27`) | 1,714 / 273 |
 | `intigriti` (legacy) | Algolia `programs_prod` + `/api/core/public/programs/...` | 202 (143 Open, 59 Suspended; 180 Public, 22 App) | 71 non-public/non-open; 13 TAC/2FA | 118 OK | 122 (`2026-12-27`) | 1,714 / 273 |
 | `yeswehack` | `api.yeswehack.com/programs` + `/{slug}` | 47 | 0 disabled | 46 OK (1 detail failed) | 47 (`2026-12-24`) | 631 / 213 |
@@ -75,12 +75,13 @@ All measurements below were collected read-only against live endpoints on `2026-
   - `data.scope[].targets[]`: **3,925 / 6,953 (56.4%)** carry 2+ identity fields (`uri`, `name`, `ipAddress`) simultaneously; `id` present on 6,953/6,953; `tags` present on 4,509/6,953.
   - Catalog extra fields: `industryName` (466/518), `isDemo`, `scopeRank` (298/518), `serviceLevel` (518/518), `productEngagementType.label` (518/518), `rewardSummary.{minReward,maxReward}` (includes `"Points"`).
 - **Latent bug fixed**: `normalize_reward_num` called `val.trunc`; fixed to `val.truncate`.
+- **Currency note**: Neither `engagements.json` nor the brief JSON exposes a currency field (checked all catalog and brief keys in the live audit). `reward_currency: "USD"` remains an unverified platform default until Bugcrowd publishes a structured currency value.
 - **Reconciled in this PR**:
   - Map structured `data.brief.safeHarborStatus.status` (`full` → `stated`, `partial` → `partial`, else `unknown`).
-  - Map structured `data.engagement.state` (`in_progress_paused` → `paused`, else `open`).
+  - Map structured `data.engagement.state` (`in_progress` → `open`, `in_progress_paused` → `paused`, unknown → `null`).
   - Add `group_id` (`data.scope[].id`) to `reward_ranges[]` entries alongside `group_index` and `group_name`.
   - Add `group_index` to Bugcrowd scope sidecar assets (`{target, type, group_index}`) so every reward range joins cleanly back to its assets (+3.5 KB gzip).
-  - Note: Preserving separate `uri` / `name` / `ip_address` fields and `engagement.*` / catalog metadata is documented for follow-up once schema scope is approved.
+  - Deferred for follow-up PR: separate `uri` / `name` / `ip_address` fields, `engagement.*` timestamps/IDs, `collaborationEnabled`, and catalog metadata (`industryName`, `scopeRank`, `serviceLevel`, `productEngagementType.label`).
 
 ### 3.4 `intigriti` (ALL 3 sources live-audited, PR #6 merged!)
 - **Official Researcher API (`INTIGRITI_PAT` active)**:
@@ -98,22 +99,29 @@ All measurements below were collected read-only against live endpoints on `2026-
 - **Constant-field finding**: Under current filtering (`public`, `open`, `!tacRequired`, `!twoFactorRequired`), `status`, `confidentiality_level`, `tac_required`, and `two_factor_required` are **constant on every emitted record** (and in Researcher API mode, `tac_required` / `two_factor_required` are inferred from the Algolia exclusion set, not returned by the API). Left in schema for compatibility pending maintainer decision on whether to drop them or widen eligibility.
 - **Reconciled in this PR**:
   - Merged PR #6 into PR #8 so **both** Researcher API and legacy paths emit `platform_data` and `scopes_by_id` (with `bounty_tier` and UTC ISO-8601 `scope_updated_at`).
-  - Extended `TIER_NAMES` to include index `6 => "Tier 4"` and `7 => "Tier 5"`.
+  - On the Researcher API path, `tac_required` and `two_factor_required` now come from the Algolia index metadata when available and emit `null` (unknown) when Algolia fails or a program is absent from the index.
+  - Extended `TIER_NAMES` to include index `6 => "Tier 4"` and `7 => "Tier 5"`; unknown positive tier IDs warn once per ID and emit `null`.
   - Fixed `v.trunc` → `v.truncate` (via PR #6).
+- **Decisions on additional audited fields**:
+  - **Deferred (follow-up PR)**: `bountyTables[]` (public scope only, full CVSS reward tables), `averagePayout` / `totalPayout`, `acceptedSubmissionCount` / `submissionCount`, `allowCollaboration`, `skipTriage`, `awardRep`, `companyName`, `companySustainable`, `industry` / `industryName`, `programType`, `createdAt` / `lastSubmissionAt` / `lastUpdatedAt`, `testingRequirements` (`automatedTooling`, `intigritiMe`, `requestHeader`, `userAgent`), and `domains.content[].requiredSkills[]`.
+  - **Open maintainer decision**: whether to keep or drop the four constant fields (`status`, `confidentiality_level`, `tac_required`, `two_factor_required`) or widen eligibility.
 
 ### 3.5 `yeswehack` (CRITICAL currency bug found!)
 - **Current emit**: `platform_data` held only `{ "slug": slug }`.
-- **Critical bug discovered**: `yeswehack.rb` hardcoded `reward_currency: "EUR"`, yet `detail.business_unit.currency` is present on **46/46** programs:
+- **Critical bug discovered**: `yeswehack.rb` hardcoded `reward_currency: "EUR"`, yet `detail.business_unit.currency` was present on every program fetched (46/46 in the concurrent audit pass where 1 detail timed out; **47/47** in the dedicated currency check):
   - **`EUR`: 30 programs**
-  - **`USD`: 17 programs (36% of catalog — previously mislabeled EUR!)** (e.g., Pine Labs, VFS Global, Tencent, ExpressVPN, DANA, GovTech SG, Harman, CyberGhost, PIA, Paddle, Maya, Ooredoo, Québec Gov).
+  - **`USD`: 17 programs (36% of catalog, previously mislabeled EUR)** (e.g., Pine Labs, VFS Global, Tencent, ExpressVPN, DANA, GovTech SG, Harman, CyberGhost, PIA, Paddle, Maya, Ooredoo, Québec Gov).
 - **Rich structured fields verified live (non-constant, non-null)**:
-  - List: `country` (47/47 ISO-2 codes!), `activity_area` (47/47), `average_first_response_time` (47/47), `hunter_audience` (1/47).
-  - Detail: `business_unit.{name,slug,currency}` (46/46), `bounty` (46/46), `vdp` (46/46), `gift` (46/46), `hall_of_fame` (46/46), `last_update_at` (46/46), `supported_languages` (46/46), `stats.{average_first_time_response,average_reward,max_reward,total_reports,...}` (46/46), **`reward_grid_{default,very_low,low,medium,high,critical}`** (45/46).
+  - List: `country` (47/47 ISO-2 codes; note `IM` is absent from `vdp-atlas/data/countries.json`, so core `country_code` uses `Country::VALID_CODES` with `country_basis: "platform"` and falls back to domain derivation for unsupported codes while `platform_data.country` keeps the raw ISO-2 value), `activity_area` (47/47), `average_first_response_time` (47/47), `hunter_audience` (1/47).
+  - Detail: `business_unit.{name,slug,currency}` (46/46 in main pass), `bounty` (46/46), `vdp` (46/46), `gift` (46/46), `hall_of_fame` (46/46), `last_update_at` (46/46), `supported_languages` (46/46), `stats.{average_first_time_response,average_reward,max_reward,total_reports,...}` (46/46), **`reward_grid_{default,very_low,low,medium,high,critical}`** (45/46).
   - Scope assets: `scopes[].{scope, scope_type, scope_type_name, asset_value}` (629/629 — `asset_value` joins directly to `reward_grid_<asset_value>`!); `out_of_scope[]` (212 plain strings).
 - **Constant / always-null fields intentionally omitted**: `archived`, `hacktivity`, `secured`, `public`, `vpn_active`, `type`, `status` (constant on all 46); `sla_enabled`, `sla_grid`, `tags`, `triaged`, `id`, `pid`, `report_count`, `disclose_bounty_*` (null on all 46).
 - **Reconciled in this PR**:
   - Use `detail.dig("business_unit", "currency")` (fallback `"EUR"` only if absent/empty) for `reward_currency`.
-  - Populate `yeswehack` `platform_data` with verified non-constant structured metadata: `slug`, `business_unit_name`, `business_unit_slug`, `business_unit_currency`, `country`, `activity_area`, `gift`, `hall_of_fame`, `last_update_at`. (Full `reward_grid_*` matrix and `asset_value` asset linkage documented for next schema wave.)
+  - Use `item["country"]` for core `country_code` (`country_basis: "platform"`) when present in `Country::VALID_CODES`, replacing domain-derived `GLOBAL` on 33 of 47 baseline programs while keeping unsupported codes such as `IM` valid against `countries.json`.
+  - Populate `yeswehack` `platform_data` with verified non-constant structured metadata: `slug`, `business_unit_name`, `business_unit_slug`, `business_unit_currency`, `country`, `activity_area`, `gift`, `hall_of_fame`, `last_update_at`.
+- **Decisions on additional audited fields**:
+  - **Deferred (follow-up PR)**: `reward_grid_*` matrix and `scopes[].asset_value` / `scope_type_name` linkage, `bounty` / `vdp` booleans (core `offers_bounties` currently stays derived from `bounty_reward_max > 0` for cross-platform consistency pending maintainer review of whether `bounty: true` with null max should count as offering bounties), `average_first_response_time`, `supported_languages`, `hunter_audience`, and `stats.*`.
 
 ---
 

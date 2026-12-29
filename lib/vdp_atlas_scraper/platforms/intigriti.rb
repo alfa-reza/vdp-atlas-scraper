@@ -44,6 +44,8 @@ module VdpAtlasScraper
         @failed_ids = []
         @scopes_by_id = {}
         @legacy_excluded_program_ids = nil
+        @legacy_algolia_metadata = {}
+        @warned_tier_ids = {}
         token = ENV["INTIGRITI_PAT"].to_s.strip
         return scrape_legacy(limit: limit) if token.empty?
 
@@ -278,14 +280,23 @@ module VdpAtlasScraper
       # keep API-mode eligibility aligned with legacy behavior.
       def legacy_excluded_program_ids
         @legacy_excluded_program_ids ||= begin
+          @legacy_algolia_metadata = {}
           fetch_algolia_programs(@http).each_with_object({}) do |h, excluded|
             next unless h.is_a?(Hash)
-            next unless h["tacRequired"] || h["twoFactorRequired"]
 
             id = h["programId"].to_s
+            unless id.empty?
+              @legacy_algolia_metadata[id] = {
+                tac: [true, false].include?(h["tacRequired"]) ? h["tacRequired"] : nil,
+                tfa: [true, false].include?(h["twoFactorRequired"]) ? h["twoFactorRequired"] : nil
+              }
+            end
+            next unless h["tacRequired"] || h["twoFactorRequired"]
+
             excluded[id] = true unless id.empty?
           end
         rescue StandardError => e
+          @legacy_algolia_metadata = {}
           warn "intigriti: legacy eligibility metadata unavailable (#{e.class}: #{e.message}); continuing with API programs"
           {}
         end
@@ -390,6 +401,10 @@ module VdpAtlasScraper
         min_cur = nil if min_cur.empty?
         scope_updated_at = domains_version.is_a?(Hash) ? normalize_iso_utc(domains_version["createdAt"]) : nil
 
+        algolia_meta = (@legacy_algolia_metadata || {})[native_id] || {}
+        tac_req = algolia_meta[:tac]
+        tfa_req = algolia_meta[:tfa]
+
         Model.program(
           id: "ig-#{company.downcase}-#{handle.downcase}",
           platform: "intigriti",
@@ -414,8 +429,8 @@ module VdpAtlasScraper
             "native_id" => native_id,
             "status" => status_name,
             "confidentiality_level" => conf_name,
-            "tac_required" => false,
-            "two_factor_required" => false,
+            "tac_required" => tac_req,
+            "two_factor_required" => tfa_req,
             "min_bounty_currency" => min_cur,
             "scope_updated_at" => scope_updated_at
           }
@@ -709,9 +724,20 @@ module VdpAtlasScraper
 
       def tier_name_of(id)
         return "" if id.nil? || !id.is_a?(Numeric)
-        return "" if id.to_i.negative? || id.to_i >= TIER_NAMES.length
 
-        TIER_NAMES[id.to_i]
+        idx = id.to_i
+        return "" if idx <= 0
+
+        if idx >= TIER_NAMES.length
+          @warned_tier_ids ||= {}
+          unless @warned_tier_ids[idx]
+            @warned_tier_ids[idx] = true
+            warn "intigriti: unknown bountyTierId #{idx}"
+          end
+          return ""
+        end
+
+        TIER_NAMES[idx]
       end
 
       def host_of_asset_name(name)

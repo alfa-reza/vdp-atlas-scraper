@@ -1622,6 +1622,8 @@ class TestScraperRegressions < Minitest::Test
     ywh_progs = ywh.scrape
     assert_equal 2, VdpAtlasScraper::Platforms::YesWeHack.schema_version
     assert_equal "USD", ywh_progs[0]["reward_currency"]
+    assert_equal "US", ywh_progs[0]["country_code"]
+    assert_equal "platform", ywh_progs[0]["country_basis"]
     assert_equal({
       "slug" => "acme-ywh",
       "business_unit_name" => "Acme Corp",
@@ -1635,6 +1637,32 @@ class TestScraperRegressions < Minitest::Test
     }, ywh_progs[0]["platform_data"])
     assert_equal [{ "target" => "api.acme.fr", "type" => "api" }], ywh.scopes_by_id["ywh-acme-ywh"]["in_scope"]
     assert_equal [{ "target" => "blog.acme.fr", "type" => "other" }], ywh.scopes_by_id["ywh-acme-ywh"]["out_of_scope"]
+
+    # 3a. YesWeHack unsupported platform country code (e.g. IM) falls back to domain derivation
+    ywh_im = VdpAtlasScraper::Platforms::YesWeHack.new
+    ywh_im_responses = {
+      "https://api.yeswehack.com/programs?page=1" => [
+        {
+          "items" => [{ "slug" => "im-prog", "title" => "IM Prog", "disabled" => false, "managed" => true, "country" => "IM", "bounty_reward_min" => 50, "bounty_reward_max" => 500 }],
+          "pagination" => { "results_per_page" => 20 }
+        }.to_json,
+        200
+      ],
+      "https://api.yeswehack.com/programs/im-prog" => [
+        {
+          "disabled" => false,
+          "business_unit" => { "currency" => "USD" },
+          "scopes" => [{ "scope" => "web.example.fr", "scope_type" => "web-application" }],
+          "out_of_scope" => []
+        }.to_json,
+        200
+      ]
+    }
+    ywh_im.define_singleton_method(:fetch) { |url| ywh_im_responses.fetch(url) }
+    ywh_im_progs = ywh_im.scrape
+    assert_equal "FR", ywh_im_progs[0]["country_code"]
+    assert_equal "domain", ywh_im_progs[0]["country_basis"]
+    assert_equal "IM", ywh_im_progs[0].dig("platform_data", "country")
 
     # 3b. Bugcrowd: safeHarborStatus, paused engagement state, group_id, and sidecar group_index
     bc_brief = {
@@ -1668,6 +1696,9 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "grp-uuid-1", bc_prog.dig("platform_data", "reward_ranges", 0, "group_id")
     assert_equal "Web Apps", bc_prog.dig("platform_data", "reward_ranges", 0, "group_name")
     assert_equal [{ "target" => "https://app.acme.example", "type" => "website", "group_index" => 0 }], bc.scopes_by_id["bc-acme-bc"]["in_scope"]
+    assert_equal "open", bc.send(:submission_state_of, "in_progress")
+    assert_equal "paused", bc.send(:submission_state_of, "in_progress_paused")
+    assert_nil bc.send(:submission_state_of, "unexpected_state")
 
     # 4. Duplicate scope selection keeps the richer record's scope entry
     scopes_map = {}
@@ -1768,6 +1799,11 @@ class TestScraperRegressions < Minitest::Test
           {
             "hits" => [
               {
+                "programId" => "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                "tacRequired" => false,
+                "twoFactorRequired" => false
+              },
+              {
                 "programId" => "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
                 "tacRequired" => true,
                 "twoFactorRequired" => false
@@ -1811,6 +1847,8 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "Acme-App", p1.dig("platform_data", "handle")
     assert_equal "open", p1.dig("platform_data", "status")
     assert_equal "public", p1.dig("platform_data", "confidentiality_level")
+    assert_nil p1.dig("platform_data", "tac_required")
+    assert_nil p1.dig("platform_data", "two_factor_required")
     assert_equal 1, ig.scopes_by_id["ig-acme-acme-app"]["in_scope"].length
     assert_equal 1, ig.scopes_by_id["ig-acme-acme-app"]["out_of_scope"].length
 
@@ -1820,6 +1858,8 @@ class TestScraperRegressions < Minitest::Test
     assert_equal false, p2["offers_bounties"]
     assert_nil p2["reward_max"]
     assert_equal 0, p2["scope_in_count"]
+    assert_equal false, p2.dig("platform_data", "tac_required")
+    assert_equal false, p2.dig("platform_data", "two_factor_required")
   ensure
     ENV["INTIGRITI_PAT"] = prev
   end

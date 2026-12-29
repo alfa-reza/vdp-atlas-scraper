@@ -46,14 +46,53 @@ scrapers.each do |klass|
     end
   end
   programs.sort_by! { |p| p["id"] }
-  payload = {
-    "platform" => klass.platform_name,
-    "synced_at" => synced_at,
-    "programs" => programs
-  }
+  schema_version = klass.respond_to?(:schema_version) ? klass.schema_version : 1
+  payload = {}
+  payload["schema_version"] = schema_version if schema_version > 1
+  payload["platform"] = klass.platform_name
+  payload["synced_at"] = synced_at
+  payload["programs"] = programs
+
   path = File.join(options[:out], "#{klass.platform_name}.json")
   json_text = JSON.pretty_generate(payload) + "\n"
   File.write(path, json_text)
+
+  scopes_sha256 = nil
+  emits_sidecar = schema_version >= 2 && scraper.respond_to?(:scopes_by_id) && scraper.scopes_by_id.is_a?(Hash)
+  if emits_sidecar
+    sorted_scopes = {}
+    programs.each do |p|
+      pid = p["id"]
+      has_counts = !p["scope_in_count"].nil? || !p["scope_out_count"].nil?
+      raw_entry = scraper.scopes_by_id[pid]
+      if has_counts
+        if raw_entry.nil?
+          abort("#{klass.platform_name}: missing scope sidecar entry for #{pid}")
+        end
+        clean = VdpAtlasScraper::Model.clean_scope_entry(raw_entry)
+        if !p["scope_in_count"].nil? && clean["in_scope"].length != p["scope_in_count"]
+          abort("#{klass.platform_name}: in_scope count mismatch for #{pid} (#{clean['in_scope'].length} != #{p['scope_in_count']})")
+        end
+        if !p["scope_out_count"].nil? && clean["out_of_scope"].length != p["scope_out_count"]
+          abort("#{klass.platform_name}: out_of_scope count mismatch for #{pid} (#{clean['out_of_scope'].length} != #{p['scope_out_count']})")
+        end
+        sorted_scopes[pid] = clean
+      end
+    end
+
+    scopes_dir = File.join(options[:out], "scopes")
+    FileUtils.mkdir_p(scopes_dir)
+    scopes_payload = {
+      "schema_version" => schema_version,
+      "platform" => klass.platform_name,
+      "synced_at" => synced_at,
+      "scopes" => sorted_scopes
+    }
+    scopes_path = File.join(scopes_dir, "#{klass.platform_name}.json")
+    scopes_text = JSON.pretty_generate(scopes_payload) + "\n"
+    File.write(scopes_path, scopes_text)
+    scopes_sha256 = Digest::SHA256.hexdigest(scopes_text)
+  end
 
   failed_ids = scraper.respond_to?(:failed_ids) ? Array(scraper.failed_ids).uniq.sort : []
   enrichment_skipped = scraper.respond_to?(:enrichment_skipped) ? !!scraper.enrichment_skipped : false
@@ -61,6 +100,8 @@ scrapers.each do |klass|
   status = (failed_ids.empty? && !enrichment_skipped && !limited) ? "complete" : "partial"
   meta_payload = {
     "platform" => klass.platform_name,
+    "schema_version" => schema_version,
+    "has_scope_sidecar" => emits_sidecar,
     "status" => status,
     "limited" => limited,
     "synced_at" => synced_at,
@@ -69,6 +110,7 @@ scrapers.each do |klass|
     "failed_ids" => failed_ids,
     "enrichment_skipped" => enrichment_skipped
   }
+  meta_payload["scopes_sha256"] = scopes_sha256 if scopes_sha256
   meta_path = File.join(options[:out], "#{klass.platform_name}.meta.json")
   File.write(meta_path, JSON.pretty_generate(meta_payload) + "\n")
 

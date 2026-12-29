@@ -28,6 +28,10 @@ module VdpAtlasScraper
         "hackerone-external"
       end
 
+      def self.schema_version
+        2
+      end
+
       def scrape(limit: 0)
         @failed_ids = []
         new_session
@@ -75,6 +79,11 @@ module VdpAtlasScraper
         Model.slugify("h1-ext-#{ep['handle'] || team['handle'] || team['id']}")
       end
 
+      def presence(val)
+        s = val.to_s.strip
+        s.empty? ? nil : s
+      end
+
       def build_program(team, ep, pid)
         handle = (ep["handle"] || team["handle"]).to_s.strip
         name = ep["name"].to_s.strip
@@ -89,15 +98,20 @@ module VdpAtlasScraper
         website = normalize_http_url(team["website"])
         policy_url = normalize_http_url(ep["policy_url"])
         disclosure_url = normalize_http_url(ep["disclosure_url"])
-        email = ep["disclosure_email"].to_s.strip
-        contact_email = email.empty? ? nil : email
+        contact_email = presence(ep["disclosure_email"])
 
         domain_hints = [website, policy_url, disclosure_url].compact
 
-        # External directory entries are reference-only; unknown bounty,
-        # scope, and submission fields stay null and safe_harbor stays unknown.
-        Model.program(
-          preserve_nil: true,
+        team_num = numeric_gid(team["id"])
+        team_id = team_num.positive? ? team_num.to_s : presence(team["id"])
+        raw_ep = presence(ep["_id"])
+        ep_num = raw_ep&.match?(/\A\d+\z/) ? raw_ep.to_i : numeric_gid(ep["id"])
+        ep_id = ep_num.positive? ? ep_num.to_s : (raw_ep || presence(ep["id"]))
+
+        # Minimal external directory reference record: omits the 9 hosted-only
+        # fields that are always null or constant and preserves native HackerOne
+        # identifiers in platform_data.
+        Model.external_program(
           id: pid,
           platform: self.class.platform_name,
           name: name,
@@ -109,15 +123,14 @@ module VdpAtlasScraper
           country_code: Country.derive(domain_hints, website: website),
           country_basis: "domain",
           org_type: OrgType.derive(domain_hints, website: website),
-          offers_bounties: nil,
-          reward_min: nil,
-          reward_max: nil,
-          reward_currency: nil,
-          safe_harbor: "unknown",
-          scope_in_count: nil,
-          scope_out_count: nil,
-          submission_state: nil,
-          managed: false
+          platform_data: {
+            "team_handle" => presence(team["handle"]),
+            "team_id" => team_id,
+            "team_name" => presence(team["name"]),
+            "external_program_id" => ep_id,
+            "external_program_handle" => presence(ep["handle"]),
+            "external_program_name" => presence(ep["name"])
+          }
         )
       end
     end

@@ -31,7 +31,11 @@ module VdpAtlasScraper
         "bugcrowd"
       end
 
-      attr_reader :failed_ids
+      def self.schema_version
+        2
+      end
+
+      attr_reader :failed_ids, :scopes_by_id
 
       # Fetches every bug-bounty engagement, stopping after limit
       # programs when limit > 0. Programs whose pages or brief documents
@@ -40,6 +44,7 @@ module VdpAtlasScraper
       # are preserved.
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         @http = HttpClient.new
         today = Time.now.utc.strftime("%Y-%m-%d")
         programs = []
@@ -72,7 +77,7 @@ module VdpAtlasScraper
 
               pid = Model.slugify("bc-#{slug}")
               program = begin
-                fetch_program(brief_url, today)
+                fetch_program(brief_url, today, category: category)
               rescue StandardError => e
                 @failed_ids << pid
                 warn "bugcrowd: skipping #{brief_url}: #{e.class}: #{e.message}"
@@ -80,7 +85,7 @@ module VdpAtlasScraper
               end
               if program.nil?
                 @failed_ids << pid
-                fallback = catalog_fallback(eng, brief_url)
+                fallback = catalog_fallback(eng, brief_url, category: category)
                 if fallback
                   warn "bugcrowd: using catalog fallback for #{brief_url} (403/missing brief)"
                   programs << fallback
@@ -102,7 +107,7 @@ module VdpAtlasScraper
 
       private
 
-      def catalog_fallback(eng, brief_url)
+      def catalog_fallback(eng, brief_url, category: nil)
         name = eng["name"].to_s.strip
         slug = slug_of(brief_url)
         return nil if name.empty? || slug.empty?
@@ -126,14 +131,21 @@ module VdpAtlasScraper
           scope_in_count: nil,
           scope_out_count: nil,
           submission_state: nil,
-          managed: true
+          managed: true,
+          platform_data: {
+            "slug" => slug,
+            "brief_url" => brief_url,
+            "category" => category,
+            "catalog_fallback" => true,
+            "reward_ranges" => []
+          }
         )
       end
 
       # Fetches one engagement page and its brief document and maps it onto
       # the normalized schema. Returns nil when either request answered
       # 403, or when the engagement renders without a brief document.
-      def fetch_program(brief_url, today)
+      def fetch_program(brief_url, today, category: nil)
         program_url =
           if brief_url.start_with?("/")
             "https://bugcrowd.com#{brief_url}"
@@ -163,6 +175,9 @@ module VdpAtlasScraper
 
         data = brief["data"] || {}
         brief_obj = data["brief"] || {}
+        eng_obj = data["engagement"] || {}
+        safe_harbor = safe_harbor_of(brief_obj["safeHarborStatus"])
+        submission_state = submission_state_of(eng_obj["state"])
 
         slug = slug_of(brief_url)
         scope_in = []
@@ -171,10 +186,21 @@ module VdpAtlasScraper
         reward_min = nil
         reward_max = nil
         offers = false
-        (data["scope"] || []).each do |group|
+        reward_ranges = []
+        (data["scope"] || []).each_with_index do |group, gidx|
           in_scope = group["inScope"] ? true : false
           if in_scope
-            r_min, r_max = reward_range_of(group)
+            r_min, r_max, tiers = reward_range_details_of(group)
+            unless tiers.empty?
+              raw_gname = group["name"].to_s.strip
+              raw_gid = group["id"].to_s.strip
+              reward_ranges << {
+                "group_index" => gidx,
+                "group_id" => raw_gid.empty? ? nil : raw_gid,
+                "group_name" => raw_gname.empty? ? nil : raw_gname,
+                "tiers" => tiers
+              }
+            end
             if r_min
               reward_min = r_min if reward_min.nil? || r_min < reward_min
               offers = true if r_min.positive?
@@ -185,12 +211,14 @@ module VdpAtlasScraper
             end
           end
           (group["targets"] || []).each do |t|
-            target = t["uri"].to_s
-            target = t["name"].to_s if target.empty?
-            target = t["ipAddress"].to_s if target.empty?
+            target = t["uri"].to_s.strip
+            target = t["name"].to_s.strip if target.empty?
+            target = t["ipAddress"].to_s.strip if target.empty?
             next if target.empty?
 
-            asset = Model.asset(target, t["category"].to_s.downcase)
+            cat = t["category"].to_s.strip.downcase
+            cat = "other" if cat.empty?
+            asset = Model.asset(target, cat, group_index: gidx)
             if in_scope
               scope_in << asset
               domains << target
@@ -199,6 +227,12 @@ module VdpAtlasScraper
             end
           end
         end
+
+        scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        pid = Model.slugify("bc-#{slug}")
+        @scopes_by_id ||= {}
+        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
         Model.program(
           id: "bc-#{slug}",
@@ -213,11 +247,18 @@ module VdpAtlasScraper
           reward_min: reward_min,
           reward_max: reward_max,
           reward_currency: (reward_min.nil? && reward_max.nil?) ? nil : "USD",
-          safe_harbor: "unknown",
+          safe_harbor: safe_harbor,
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
-          submission_state: "open",
-          managed: true
+          submission_state: submission_state,
+          managed: true,
+          platform_data: {
+            "slug" => slug,
+            "brief_url" => brief_url,
+            "category" => category,
+            "catalog_fallback" => false,
+            "reward_ranges" => reward_ranges
+          }
         )
       end
 
@@ -276,24 +317,55 @@ module VdpAtlasScraper
       # Extracts [min, max] payouts across all numeric tier hashes in
       # rewardRangeData (ignoring non-object entries such as "programMax").
       def reward_range_of(group)
+        r_min, r_max, _tiers = reward_range_details_of(group)
+        [r_min, r_max]
+      end
+
+      # Extracts [min, max, tiers] where tiers maps tier key -> {"min", "max"}.
+      def reward_range_details_of(group)
         data = group["rewardRangeData"]
-        return [nil, nil] unless data.is_a?(Hash)
+        return [nil, nil, {}] unless data.is_a?(Hash)
 
         mins = []
         maxs = []
-        data.each_value do |raw|
+        tiers = {}
+        data.keys.map(&:to_s).sort.each do |k|
+          raw = data[k]
           next unless raw.is_a?(Hash)
 
           mn = raw["min"]
           mx = raw["max"]
-          mins << normalize_reward_num(mn) if mn.is_a?(Numeric) && mn.positive?
-          maxs << normalize_reward_num(mx) if mx.is_a?(Numeric) && mx.positive?
+          mn_val = mn.is_a?(Numeric) && mn.positive? ? normalize_reward_num(mn) : nil
+          mx_val = mx.is_a?(Numeric) && mx.positive? ? normalize_reward_num(mx) : nil
+          next if mn_val.nil? && mx_val.nil?
+
+          mins << mn_val if mn_val
+          maxs << mx_val if mx_val
+          tiers[k] = { "min" => mn_val, "max" => mx_val }
         end
-        [mins.min, maxs.max]
+        [mins.min, maxs.max, tiers]
+      end
+
+      def safe_harbor_of(sh)
+        return "unknown" unless sh.is_a?(Hash)
+
+        case sh["status"].to_s.strip.downcase
+        when "full" then "stated"
+        when "partial" then "partial"
+        else "unknown"
+        end
+      end
+
+      def submission_state_of(raw_state)
+        case raw_state.to_s.strip
+        when "in_progress" then "open"
+        when "in_progress_paused" then "paused"
+        else nil
+        end
       end
 
       def normalize_reward_num(val)
-        if val.is_a?(Float) && val.finite? && val == val.trunc
+        if val.is_a?(Float) && val.finite? && val == val.truncate
           val.to_i
         else
           val

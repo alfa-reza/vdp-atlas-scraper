@@ -70,13 +70,15 @@ class TestScraperRegressions < Minitest::Test
     wh = VdpAtlasScraper::Platforms::WhiteHub.new
 
     play_asset = wh.send(:classify_target, "https://play.google.com/store/apps/details?id=vn.example.app", "Android")
-    assert_equal "web", play_asset["type"]
+    assert_equal "android", play_asset["type"]
     assert_equal "https://play.google.com/store/apps/details?id=vn.example.app", play_asset["target"]
 
     apple_asset = wh.send(:classify_target, "https://apps.apple.com/vn/app/example/id123456", "iOS")
+    assert_equal "ios", apple_asset["type"]
     assert_equal "https://apps.apple.com/vn/app/example/id123456", apple_asset["target"]
 
     gh_asset = wh.send(:classify_target, "https://github.com/example/repo", "Source")
+    assert_equal "source_code", gh_asset["type"]
     assert_equal "https://github.com/example/repo", gh_asset["target"]
 
     policy_assets = wh.send(:extract_assets_from_line, "Mobile: https://play.google.com/store/apps/details?id=vn.example.app and https://github.com/example/repo")
@@ -101,6 +103,135 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "VND", cur3
   end
 
+  def test_whitehub_preserves_non_http_rows_and_honors_type_column
+    wh = VdpAtlasScraper::Platforms::WhiteHub.new
+    targets_html = <<~HTML
+      <table class="targets-table"><tbody>
+        <tr><td>*.cystack.net</td><td>Website</td><td>In scope</td></tr>
+        <tr><td>Desktop Software</td><td>Desktop</td><td>In scope</td></tr>
+        <tr><td>Android App</td><td>Android</td><td>In scope</td></tr>
+        <tr><td>iOS App</td><td>iOS</td><td>In scope</td></tr>
+        <tr><td>Testing WhiteHub</td><td>Other</td><td>In scope</td></tr>
+        <tr><td><a href="https://chrome.google.com/webstore/detail/example/abc">Extension</a></td><td>Desktop</td><td>In scope</td></tr>
+        <tr><td><a href="https://github.com/example/repo">Source code</a></td><td>Source Code</td><td>Out of scope</td></tr>
+        <tr><td>Legacy Client</td><td>Desktop</td><td>Out of scope</td></tr>
+      </tbody></table>
+    HTML
+    in_scope, out_scope, known = wh.send(:parse_targets_html, targets_html)
+    assert_equal true, known
+    assert_equal(
+      [
+        ["*.cystack.net", "domain"],
+        ["Desktop Software", "desktop"],
+        ["Android App", "android"],
+        ["iOS App", "ios"],
+        ["Testing WhiteHub", "other"],
+        ["https://chrome.google.com/webstore/detail/example/abc", "desktop"]
+      ],
+      in_scope.map { |a| [a["target"], a["type"]] }
+    )
+    assert_equal(
+      [["https://github.com/example/repo", "source_code"], ["Legacy Client", "desktop"]],
+      out_scope.map { |a| [a["target"], a["type"]] }
+    )
+    assert_equal "Desktop", in_scope[1]["type_label"]
+    assert_equal "Other", in_scope[4]["type_label"]
+  end
+
+  def test_whitehub_missing_targets_table_is_unknown_not_zero
+    wh = VdpAtlasScraper::Platforms::WhiteHub.new
+    detail = lambda do |name|
+      "<html><head><title>#{name} | WhiteHub</title></head><body><p>100 USD</p></body></html>"
+    end
+    pages = {
+      "https://whitehub.net/programs" => [
+        '<a href="/programs/missing-prog">Missing</a><a href="/programs/empty-prog">Empty</a>' \
+        '<a href="/programs/gone-prog">Gone</a>',
+        200
+      ],
+      "https://whitehub.net/en/programs" => ["", 200],
+      "https://whitehub.net/en/programs/missing-prog" => [detail.call("Missing Prog"), 200],
+      # No targets table and no explicit empty statement (the live
+      # one-mount targets URL redirects back to the detail page).
+      "https://whitehub.net/en/programs/missing-prog/targets" => [detail.call("Missing Prog"), 200],
+      "https://whitehub.net/en/programs/missing-prog/bounty" => ["", 404],
+      "https://whitehub.net/en/programs/empty-prog" => [detail.call("Empty Prog"), 200],
+      "https://whitehub.net/en/programs/empty-prog/targets" => [
+        "<html><body><div>No targets listed.</div></body></html>", 200
+      ],
+      "https://whitehub.net/en/programs/empty-prog/bounty" => ["", 404],
+      "https://whitehub.net/en/programs/gone-prog" => [detail.call("Gone Prog"), 200],
+      "https://whitehub.net/en/programs/gone-prog/targets" => ["", 404],
+      "https://whitehub.net/en/programs/gone-prog/bounty" => ["", 404]
+    }
+    wh.define_singleton_method(:fetch) { |url| pages.fetch(url) }
+
+    programs = wh.scrape
+    assert_equal 3, programs.length
+
+    missing = programs.find { |prog| prog["id"] == "wh-missing-prog" }
+    assert_nil missing["scope_in_count"]
+    assert_nil missing["scope_out_count"]
+    refute wh.scopes_by_id.key?("wh-missing-prog")
+
+    gone = programs.find { |prog| prog["id"] == "wh-gone-prog" }
+    assert_nil gone["scope_in_count"]
+    assert_nil gone["scope_out_count"]
+    refute wh.scopes_by_id.key?("wh-gone-prog")
+
+    empty = programs.find { |prog| prog["id"] == "wh-empty-prog" }
+    assert_equal 0, empty["scope_in_count"]
+    assert_equal 0, empty["scope_out_count"]
+    assert_equal({ "in_scope" => [], "out_of_scope" => [] },
+                 wh.scopes_by_id["wh-empty-prog"].slice("in_scope", "out_of_scope"))
+  end
+
+  def test_bugbop_where_to_test_heading_and_h1_name
+    bb = VdpAtlasScraper::Platforms::Bugbop.new
+    list_html = <<~HTML
+      <ol>
+        <li class="relative card"><h2><a href="/programs/11111111-1111-4111-8111-111111111111"><span></span>Kurodyne</a></h2><a rel="noopener noreferrer" href="https://kurodyne.example">https://kurodyne.example</a></li>
+      </ol>
+    HTML
+    detail_html = <<~HTML
+      <html><head><title>Kurodyne Bug Bounty | Bugbop</title></head><body>
+      <h1 class="scroll-m-20 text-xl font-bold text-gray-900 sm:text-2xl wrap-anywhere">Kurodyne</h1>
+      <a class="relative truncate hover:underline" href="https://kurodyne.example">https://kurodyne.example</a>
+      <a href="/programs/11111111-1111-4111-8111-111111111111/reports/new">Report Bug</a>
+      <div><span>Access</span><span><span>Public</span></span></div>
+      <div><span>Bounty</span><span>$50 - $1200</span></div>
+      <div class="lexxy-content">
+        <h1>Description Heading Must Not Win</h1>
+        <h3>Where to Test</h3>
+        <p>Only these systems are in scope:</p>
+        <ul><li><code>kurodyne.example</code> and <code>mcp.kurodyne.example</code></li><li>api.kurodyne.example</li></ul>
+        <h3>Rules for Testing</h3>
+        <ul><li>Use only accounts you own on accounts.kurodyne.example</li></ul>
+      </div>
+      </body></html>
+    HTML
+    pages = {
+      "https://bugbop.com/public-programs" => [list_html, 200],
+      "https://bugbop.com/programs/11111111-1111-4111-8111-111111111111" => [detail_html, 200]
+    }
+    bb.define_singleton_method(:fetch) { |url| pages.fetch(url) }
+
+    programs = bb.scrape
+    assert_equal 1, programs.length
+    prog = programs[0]
+    assert_equal "Kurodyne", prog["name"]
+    assert_equal 2, prog["scope_in_count"]
+    assert_nil prog["scope_out_count"]
+    assert_equal(
+      ["kurodyne.example and mcp.kurodyne.example", "api.kurodyne.example"],
+      bb.scopes_by_id[prog["id"]]["in_scope"].map { |a| a["target"] }
+    )
+
+    # Title fallback strips the platform suffix.
+    assert_equal "Acme Bug Bounty",
+                 bb.send(:extract_detail_name, "<html><head><title>Acme Bug Bounty | Bugbop</title></head></html>")
+  end
+
   def test_bugbase_structured_scope_exclusion_and_bounty_info
     bb = VdpAtlasScraper::Platforms::Bugbase.new
 
@@ -109,7 +240,7 @@ class TestScraperRegressions < Minitest::Test
         "_id" => "sg-in",
         "groupName" => "In Scope",
         "isInScope" => true,
-        "assets" => %w[a1 a2 a_dup]
+        "assets" => %w[a_dup a2 a1]
       },
       {
         "_id" => "sg-out",
@@ -119,19 +250,55 @@ class TestScraperRegressions < Minitest::Test
       }
     ]
     assets_by_id = {
-      "a1" => { "_id" => "a1", "url" => "https://example.com", "assetType" => "web" },
-      "a2" => { "_id" => "a2", "url" => "https://excluded.example.com", "assetType" => "web" },
+      "a1" => {
+        "_id" => "a1", "url" => "https://example.com", "assetType" => "web",
+        "assetName" => "Example Web", "labels" => %w[Production Marketing],
+        "status" => "active", "updatedAt" => "2025-01-01T09:43:34.163Z",
+        "resolvedBugsCount" => 9, "resolvedBugsPercentage" => 90,
+        "totalSubmissions" => 10, "whitelistRequirements" => %w[email phone],
+        "customWhitelistDescription" => "TestFlight ID"
+      },
+      "a2" => {
+        "_id" => "a2", "url" => "https://excluded.example.com", "assetType" => "web",
+        "assetName" => "Excluded", "labels" => [], "status" => "active",
+        "updatedAt" => "2022-09-19T14:27:45.000Z",
+        "resolvedBugsCount" => 0, "resolvedBugsPercentage" => 0,
+        "whitelistRequirements" => []
+      },
       "a_dup" => { "_id" => "a_dup", "url" => "https://example.com", "assetType" => "web" },
       "a3" => { "_id" => "a3", "url" => "https://admin.example.com", "assetType" => "api" }
     }
 
     scope_in, scope_out, total_refs = bb.send(:resolve_scope_assets, scope_groups, assets_by_id)
     assert_equal 5, total_refs
-    assert_equal [{ "target" => "https://example.com", "type" => "web", "scope_group_id" => "sg-in" }], scope_in
+    assert_equal(
+      [{
+        "target" => "https://example.com", "type" => "web", "scope_group_id" => "sg-in",
+        "asset_name" => "Example Web", "labels" => %w[Production Marketing],
+        "status" => "active", "updated_at" => "2025-01-01T09:43:34Z",
+        "resolved_bugs_count" => 9, "resolved_bugs_percentage" => 90,
+        "total_submissions" => 10, "whitelist_requirements" => %w[email phone],
+        "custom_whitelist_description" => "TestFlight ID"
+      }],
+      scope_in
+    )
     assert_equal(
       [
-        { "target" => "https://admin.example.com", "type" => "api", "scope_group_id" => "sg-out" },
-        { "target" => "https://excluded.example.com", "type" => "web", "scope_group_id" => "sg-out" }
+        {
+          "target" => "https://admin.example.com", "type" => "api", "scope_group_id" => "sg-out",
+          "asset_name" => nil, "labels" => [], "status" => nil, "updated_at" => nil,
+          "resolved_bugs_count" => nil, "resolved_bugs_percentage" => nil,
+          "total_submissions" => nil, "whitelist_requirements" => nil,
+          "custom_whitelist_description" => nil
+        },
+        {
+          "target" => "https://excluded.example.com", "type" => "web", "scope_group_id" => "sg-out",
+          "asset_name" => "Excluded", "labels" => [], "status" => "active",
+          "updated_at" => "2022-09-19T14:27:45Z",
+          "resolved_bugs_count" => 0, "resolved_bugs_percentage" => 0,
+          "total_submissions" => nil, "whitelist_requirements" => [],
+          "custom_whitelist_description" => nil
+        }
       ],
       scope_out
     )
@@ -279,10 +446,18 @@ class TestScraperRegressions < Minitest::Test
           "max_bounty" => "50000.0",
           "state" => "published",
           "status" => { "name" => "Active" },
+          "audit_program" => false,
+          "deposit" => true,
+          "hai_reward" => 25,
+          "hacker_ranks_count" => 37,
+          "new_program" => true,
+          "program_of_the_week" => false,
+          "logo" => "/uploads/bounty_program/logo/abc/logo.png?timestamp=123",
+          "focus_area" => "Web app focus",
           "managed_by_company_name" => "HackenProof",
           "scopes" => [
-            { "target" => "app.acme.de", "out_of_scope" => false },
-            { "target" => "excluded.gov.uk", "out_of_scope" => true }
+            { "id" => "scope-1", "position" => 0, "target" => "app.acme.de", "title" => "Web", "criticality" => "Critical", "target_description" => "Main app", "out_of_scope" => false },
+            { "id" => "scope-2", "position" => 1, "target" => "excluded.gov.uk", "title" => "Web", "criticality" => "None", "target_description" => "", "out_of_scope" => true }
           ]
         }.to_json,
         200
@@ -321,7 +496,22 @@ class TestScraperRegressions < Minitest::Test
         200
       ],
       "https://hackenproof.com/programs-api/companies/acme" => [
-        { "website_link" => "https://acme.example.com/" }.to_json,
+        {
+          "website_link" => "https://acme.example.com/",
+          "twitter_link" => "https://x.com/acme",
+          "telegram_link" => "https://t.me/acme",
+          "discord_link" => "",
+          "linkedin_link" => "https://www.linkedin.com/company/acme",
+          "contact_us_link" => "https://acme.example.com/contact",
+          "bounty_programs_count" => 4,
+          "vdp_programs_count" => 1,
+          "submissions" => 342,
+          "tvl" => 0,
+          "kyc" => false,
+          "max_bounty" => 250_000,
+          "created_at" => "May 14, 2025",
+          "last_program_published_at" => "November 27, 2026"
+        }.to_json,
         200
       ],
       "https://hackenproof.com/programs-api/companies/uni" => [
@@ -354,6 +544,38 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 1, bounty["scope_out_count"]
     assert_equal "open", bounty["submission_state"]
     assert_equal true, bounty["managed"]
+    bounty_pd = bounty["platform_data"]
+    assert_equal "https://x.com/acme", bounty_pd["company_twitter_link"]
+    assert_equal "https://t.me/acme", bounty_pd["company_telegram_link"]
+    assert_nil bounty_pd["company_discord_link"]
+    assert_equal "https://www.linkedin.com/company/acme", bounty_pd["company_linkedin_link"]
+    assert_equal "https://acme.example.com/contact", bounty_pd["company_contact_us_link"]
+    assert_equal 4, bounty_pd["company_bounty_programs_count"]
+    assert_equal 1, bounty_pd["company_vdp_programs_count"]
+    assert_equal 342, bounty_pd["company_submissions"]
+    assert_equal 0, bounty_pd["company_tvl"]
+    assert_equal false, bounty_pd["company_kyc"]
+    assert_equal 250_000, bounty_pd["company_max_bounty"]
+    assert_equal "2025-05-14", bounty_pd["company_created_at"]
+    assert_equal "2026-11-27", bounty_pd["company_last_program_published_at"]
+    assert_equal "published", bounty_pd["state"]
+    assert_equal "Active", bounty_pd["status_name"]
+    assert_equal false, bounty_pd["audit_program"]
+    assert_equal true, bounty_pd["deposit"]
+    assert_equal 25, bounty_pd["hai_reward"]
+    assert_equal 37, bounty_pd["hacker_ranks_count"]
+    assert_equal true, bounty_pd["new_program"]
+    assert_equal false, bounty_pd["program_of_the_week"]
+    assert_equal "https://hackenproof.com/uploads/bounty_program/logo/abc/logo.png?timestamp=123", bounty_pd["logo_url"]
+    assert_equal "Web app focus", bounty_pd["focus_area"]
+    assert_equal(
+      [{ "target" => "app.acme.de", "type" => "Web", "criticality" => "Critical", "id" => "scope-1", "position" => 0, "target_description" => "Main app" }],
+      hp.scopes_by_id["hp-acme-bounty"]["in_scope"]
+    )
+    assert_equal(
+      [{ "target" => "excluded.gov.uk", "type" => "Web", "criticality" => "None", "id" => "scope-2", "position" => 1, "target_description" => nil }],
+      hp.scopes_by_id["hp-acme-bounty"]["out_of_scope"]
+    )
 
     assert_equal "hp-uni-vdp", vdp["id"]
     assert_equal "paused", vdp["submission_state"]
@@ -366,6 +588,17 @@ class TestScraperRegressions < Minitest::Test
     assert_nil vdp["reward_max"]
     assert_equal "paused", vdp["submission_state"]
     assert_equal true, vdp["managed"]
+    # VDP detail/company payloads without the new fields emit honest nulls.
+    assert_equal "paused", vdp["platform_data"]["state"]
+    assert_nil vdp["platform_data"]["status_name"]
+    assert_nil vdp["platform_data"]["audit_program"]
+    assert_nil vdp["platform_data"]["deposit"]
+    assert_nil vdp["platform_data"]["hai_reward"]
+    assert_nil vdp["platform_data"]["logo_url"]
+    assert_nil vdp["platform_data"]["focus_area"]
+    assert_nil vdp["platform_data"]["company_twitter_link"]
+    assert_nil vdp["platform_data"]["company_created_at"]
+    assert_nil vdp["platform_data"]["company_max_bounty"]
 
     assert_nil hp.send(:normalize_website, "bad url with space")
     assert_nil hp.send(:normalize_website, "https://user:pass@example.com")
@@ -555,7 +788,17 @@ class TestScraperRegressions < Minitest::Test
           "needsConfirmation" => false, "finished" => false,
           "archivedAt" => nil, "reportsForbidden" => false,
           "rewardKind" => "money", "standoffTriage" => false,
-          "triageType" => "full", "hasTriagers" => true
+          "triageType" => "full", "hasTriagers" => true,
+          "firstResponseTargetSeconds" => nil, "decisionTargetSeconds" => nil,
+          "payoutTargetSeconds" => nil,
+          "createdAt" => "2022-05-18T16:27:20.055122Z",
+          "updatedAt" => "2026-10-15T11:01:58.017650Z",
+          "contractType" => "agency", "withContract" => true,
+          "participationFormat" => "solo", "canShareRewards" => true,
+          "duplicateRules" => false, "enableVpn" => false,
+          "triageEnabled" => true, "needsKyc" => false,
+          "personalEntrepreneursAllowed" => false,
+          "participantsCount" => nil, "isExternalPartnerProgram" => false
         },
         {
           "id" => 86, "slug" => "gov_portal", "name" => "Gov Portal RU",
@@ -610,7 +853,23 @@ class TestScraperRegressions < Minitest::Test
 
     flowwow_ssr = {
       "pageProps" => {
-        "program" => { "id" => 414, "name" => "Flowwow" },
+        "program" => {
+          "id" => 414, "name" => "Flowwow",
+          # Detail carries SLA targets the listing leaves null; detail
+          # isExternalPartnerProgram is null and must fall back to listing.
+          "firstResponseTargetSeconds" => 864_000,
+          "decisionTargetSeconds" => 1_728_000,
+          "payoutTargetSeconds" => 3_456_000,
+          "isExternalPartnerProgram" => nil,
+          "vendor" => {
+            "id" => 2, "name" => "Flowwow Vendor", "shortName" => "flowwow",
+            "status" => "active", "partnerName" => nil, "partnerId" => 1,
+            "created" => "2022-05-18T16:27:06.783592Z",
+            "lastModified" => "2026-12-21T06:24:57.660580Z",
+            "publishedAt" => "2022-05-18T16:27:06.783592Z",
+            "description" => "do not emit"
+          }
+        },
         "reward" => {
           "currency" => "rub",
           "onlyMaxPayment" => false,
@@ -667,12 +926,14 @@ class TestScraperRegressions < Minitest::Test
 
     flowwow_scopes = [
       {
+        "id" => 41, "appTypeId" => 2,
         "programId" => 414,
         "severity" => "none",
         "appTypeName" => "Domain",
         "scope" => "https://flowwow.com/\napis.flowwow.com"
       },
       {
+        "id" => 42, "appTypeId" => 5,
         "programId" => 414,
         "severity" => "none",
         "appTypeName" => "Android: Play Store",
@@ -738,6 +999,33 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 0, p1["scope_out_count"]
     assert_equal "open", p1["submission_state"]
     assert_equal true, p1["managed"]
+    p1_pd = p1["platform_data"]
+    assert_equal 864_000, p1_pd["first_response_target_seconds"]
+    assert_equal 1_728_000, p1_pd["decision_target_seconds"]
+    assert_equal 3_456_000, p1_pd["payout_target_seconds"]
+    assert_equal false, p1_pd["reports_forbidden"]
+    assert_equal true, p1_pd["has_triagers"]
+    assert_equal false, p1_pd["finished"]
+    assert_equal "2022-05-18T16:27:20Z", p1_pd["created_at"]
+    assert_equal "2026-10-15T11:01:58Z", p1_pd["updated_at"]
+    assert_equal "agency", p1_pd["contract_type"]
+    assert_equal true, p1_pd["with_contract"]
+    assert_equal "solo", p1_pd["participation_format"]
+    assert_equal true, p1_pd["can_share_rewards"]
+    assert_equal false, p1_pd["duplicate_rules"]
+    assert_equal false, p1_pd["enable_vpn"]
+    assert_equal true, p1_pd["triage_enabled"]
+    assert_equal false, p1_pd["needs_kyc"]
+    assert_equal false, p1_pd["personal_entrepreneurs_allowed"]
+    assert_nil p1_pd["participants_count"]
+    assert_equal false, p1_pd["is_external_partner_program"]
+    assert_equal "2022-05-18T16:27:06Z", p1_pd["vendor"]["created"]
+    assert_equal "2026-12-21T06:24:57Z", p1_pd["vendor"]["last_modified"]
+    assert_equal "2022-05-18T16:27:06Z", p1_pd["vendor"]["published_at"]
+    refute p1_pd["vendor"].key?("description")
+    flowwow_assets = scraper.scopes_by_id["standoff365-414"]["in_scope"]
+    assert_equal [41, 41, 42], flowwow_assets.map { |a| a["id"] }.sort
+    assert_equal [2, 2, 5], flowwow_assets.map { |a| a["app_type_id"] }.sort
 
     p2 = programs.find { |p| p["id"] == "standoff365-86" }
     assert_equal "Portal Services", p2["name"]
@@ -762,6 +1050,11 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 500_000, p3["reward_max"]
     assert_equal "RUB", p3["reward_currency"]
     assert_equal "invite_only", p3["submission_state"]
+    assert_equal false, p3["platform_data"]["finished"]
+    assert_equal false, p3["platform_data"]["reports_forbidden"]
+    assert_nil p3["platform_data"]["has_triagers"]
+    assert_nil p3["platform_data"]["first_response_target_seconds"]
+    assert_nil p3["platform_data"]["created_at"]
   end
 
   def test_issuehunt_scrapes_directory_api_with_json_fixtures
@@ -2167,7 +2460,9 @@ class TestScraperRegressions < Minitest::Test
     require "tmpdir"
     require "fileutils"
 
-    # 1. Immunefi: structured platform_data, duplicate assets preserved, primaryPaymentWallet/rewardsPool/isSafeHarbor omitted
+    # 1. Immunefi: structured platform_data, duplicate assets preserved,
+    # eligibility/poc/wallet/logo/audits/known_issues emitted, rewardsPool/isSafeHarbor omitted,
+    # hidden scope -> null count + no sidecar, reward_min from min/fixed rewards
     im_catalog = [
       {
         "slug" => "demo-defi",
@@ -2195,6 +2490,16 @@ class TestScraperRegressions < Minitest::Test
         "immunefiStandard" => true,
         "responsiblePublicationCategory" => "category_3",
         "tenPercentEconomicRule" => true,
+        "eligibilityCriteria" => ["no_ofac_sdn", "no_employee"],
+        "pocPerTypeAndSeverity" => ["smart_contract - critical", "smart_contract - low"],
+        "logo" => "https://cdn.example/demo.webp",
+        "audits" => [
+          { "id" => "db_abc", "url" => "https://github.com/demo/audits", "auditor" => "All audits", "date" => "2026-06-10T00:00:00.000Z" }
+        ],
+        "knownIssues" => [
+          { "id" => 1489, "link" => "https://github.com/demo/issues", "description" => "Known issue note",
+            "lastUpdatedAt" => "2026-03-30T22:00:00.000Z", "relatedImpactInScope" => "smart_contract" }
+        ],
         "maxBounty" => 500_000,
         "rewards" => [
           {
@@ -2210,9 +2515,43 @@ class TestScraperRegressions < Minitest::Test
           }
         ],
         "assets" => [
-          { "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract", "isPrimacyOfImpact" => true, "isSafeHarbor" => false },
-          { "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract", "isPrimacyOfImpact" => false, "isSafeHarbor" => false }
+          { "id" => "99596", "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract",
+            "isPrimacyOfImpact" => true, "isSafeHarbor" => false,
+            "addedAt" => "2026-05-04T09:39:08.649Z", "revision" => 0, "description" => "Demo Vault" },
+          { "id" => "1HWax05ZGVCUGhWL0sNHQM", "url" => "https://etherscan.io/address/0xabc", "type" => "smart_contract",
+            "isPrimacyOfImpact" => false, "isSafeHarbor" => false,
+            "addedAt" => "2026-05-05T00:00:00.000Z", "revision" => 2, "description" => nil }
         ]
+      },
+      {
+        # Hidden scope: count must be null and no sidecar entry recorded,
+        # even though the payload still lists assets.
+        "slug" => "hidden-defi", "project" => "Hidden DeFi",
+        "websiteUrl" => "https://hidden.example/", "hideAssetsInScope" => true,
+        "maxBounty" => 2000,
+        "rewards" => [{ "severity" => "critical", "assetType" => "smart_contract", "rewardModel" => "range", "maxReward" => 2000 }],
+        "assets" => [{ "id" => "1", "url" => "https://etherscan.io/address/0xdef", "type" => "smart_contract", "isPrimacyOfImpact" => false }]
+      },
+      {
+        # Fixed-model rows only: reward_min is the smallest fixedReward,
+        # ignoring null/zero floors.
+        "slug" => "fixed-defi", "project" => "Fixed DeFi",
+        "websiteUrl" => "https://fixed.example/", "hideAssetsInScope" => false,
+        "maxBounty" => 10_000,
+        "rewards" => [
+          { "severity" => "critical", "rewardModel" => "fixed", "fixedReward" => 5000 },
+          { "severity" => "low", "rewardModel" => "fixed", "fixedReward" => 250, "minReward" => 0 },
+          { "severity" => "medium", "rewardModel" => "range", "minReward" => nil, "maxReward" => 1000 }
+        ],
+        "assets" => []
+      },
+      {
+        # Inconsistent source: derived floor above maxBounty -> honest null.
+        "slug" => "inverted-defi", "project" => "Inverted DeFi",
+        "websiteUrl" => "https://inverted.example/", "hideAssetsInScope" => false,
+        "maxBounty" => 100,
+        "rewards" => [{ "severity" => "low", "rewardModel" => "range", "minReward" => 500, "maxReward" => 100 }],
+        "assets" => []
       }
     ]
     im_http = Object.new
@@ -2224,7 +2563,7 @@ class TestScraperRegressions < Minitest::Test
     VdpAtlasScraper::HttpClient.define_singleton_method(:new, prev_http_new)
 
     assert_equal 2, VdpAtlasScraper::Platforms::Immunefi.schema_version
-    assert_equal 1, im_progs.length
+    assert_equal 4, im_progs.length
     im_pd = im_progs[0]["platform_data"]
     assert_equal "demo-defi", im_pd["slug"]
     assert_equal "2025-01-10T05:00:00Z", im_pd["launch_date"]
@@ -2234,19 +2573,63 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "https://github.com/demo/contracts", im_pd["github_url"]
     assert_equal "category_3", im_pd["responsible_publication_category"]
     assert_equal true, im_pd["ten_percent_economic_rule"]
-    refute im_pd.key?("primary_payment_wallet")
+    assert_equal "EVM", im_pd["primary_payment_wallet"]
+    assert_equal %w[no_ofac_sdn no_employee], im_pd["eligibility_criteria"]
+    assert_equal ["smart_contract - critical", "smart_contract - low"], im_pd["poc_per_type_and_severity"]
+    assert_equal "https://cdn.example/demo.webp", im_pd["logo_url"]
+    assert_equal(
+      [{ "id" => "db_abc", "url" => "https://github.com/demo/audits", "auditor" => "All audits", "date" => "2026-06-10T00:00:00Z" }],
+      im_pd["audits"]
+    )
+    assert_equal(
+      [{ "id" => 1489, "link" => "https://github.com/demo/issues", "description" => "Known issue note",
+         "last_updated_at" => "2026-03-30T22:00:00Z", "related_impact_in_scope" => "smart_contract" }],
+      im_pd["known_issues"]
+    )
     refute im_pd.key?("rewards_pool")
     assert_equal 1, im_pd["rewards"].length
     assert_equal "critical", im_pd["rewards"][0]["severity"]
     assert_equal "unknown", im_progs[0]["safe_harbor"]
+    assert_equal 30_000, im_progs[0]["reward_min"]
+    assert_equal 500_000, im_progs[0]["reward_max"]
+    assert_equal "USD", im_progs[0]["reward_currency"]
     assert_equal 2, im_progs[0]["scope_in_count"]
     assert_nil im_progs[0]["scope_out_count"]
     assert_equal 2, im.scopes_by_id["im-demo-defi"]["in_scope"].length
     assert_equal [], im.scopes_by_id["im-demo-defi"]["out_of_scope"]
     refute im.scopes_by_id["im-demo-defi"]["in_scope"][0].key?("is_safe_harbor")
     assert_includes [true, false], im.scopes_by_id["im-demo-defi"]["in_scope"][0]["is_primacy_of_impact"]
+    im_asset = im.scopes_by_id["im-demo-defi"]["in_scope"].find { |a| a["id"] == "99596" }
+    assert_equal "2026-05-04T09:39:08Z", im_asset["added_at"]
+    assert_equal 0, im_asset["revision"]
+    assert_equal "Demo Vault", im_asset["description"]
+    im_asset2 = im.scopes_by_id["im-demo-defi"]["in_scope"].find { |a| a["id"] == "1HWax05ZGVCUGhWL0sNHQM" }
+    assert_equal 2, im_asset2["revision"]
+    assert_nil im_asset2["description"]
 
-    # 2. HackenProof: structured platform_data, Private strings -> nil, focus_area omitted, scopes criticality preserved
+    im_hidden = im_progs.find { |pr| pr["id"] == "im-hidden-defi" }
+    assert_nil im_hidden["scope_in_count"]
+    assert_nil im_hidden["scope_out_count"]
+    refute im.scopes_by_id.key?("im-hidden-defi")
+    assert_equal true, im_hidden.dig("platform_data", "hide_assets_in_scope")
+    assert_equal [], im_hidden.dig("platform_data", "eligibility_criteria")
+    assert_equal [], im_hidden.dig("platform_data", "poc_per_type_and_severity")
+    assert_nil im_hidden.dig("platform_data", "primary_payment_wallet")
+    assert_nil im_hidden.dig("platform_data", "logo_url")
+    assert_equal [], im_hidden.dig("platform_data", "audits")
+    assert_equal [], im_hidden.dig("platform_data", "known_issues")
+    assert_nil im_hidden["reward_min"]
+
+    im_fixed = im_progs.find { |pr| pr["id"] == "im-fixed-defi" }
+    assert_equal 250, im_fixed["reward_min"]
+    assert_equal 0, im_fixed["scope_in_count"]
+    assert_equal [], im.scopes_by_id["im-fixed-defi"]["in_scope"]
+
+    im_inverted = im_progs.find { |pr| pr["id"] == "im-inverted-defi" }
+    assert_nil im_inverted["reward_min"]
+    assert_equal 100, im_inverted["reward_max"]
+
+    # 2. HackenProof: structured platform_data, Private strings -> nil, company/detail fields and scope metadata preserved
     hp = VdpAtlasScraper::Platforms::Hackenproof.new
     hp_responses = {
       "https://hackenproof.com/programs-api/programs?not_audits=true&page=1&per_page=100" => [
@@ -2297,6 +2680,10 @@ class TestScraperRegressions < Minitest::Test
           "state" => "published",
           "status" => { "name" => "Active" },
           "focus_area" => "## Long markdown policy prose",
+          "audit_program" => false, "deposit" => false, "hai_reward" => 0,
+          "hacker_ranks_count" => 12, "new_program" => false,
+          "program_of_the_week" => true,
+          "logo" => "/uploads/bounty_program/logo/pco/logo.png",
           "rewards" => {
             "low_min" => 100, "low_max" => 500,
             "medium_min" => 500, "medium_max" => 2000,
@@ -2309,13 +2696,21 @@ class TestScraperRegressions < Minitest::Test
           "pool_url" => "https://github.com/pco/pool",
           "final_report_url" => "",
           "scopes" => [
-            { "target" => "https://app.pco.example", "title" => "Web", "criticality" => "Critical", "out_of_scope" => false, "target_description" => "markdown prose" },
-            { "target" => "https://docs.pco.example", "title" => "Web", "criticality" => "None", "out_of_scope" => true }
+            { "id" => "pco-1", "position" => 0, "target" => "https://app.pco.example", "title" => "Web", "criticality" => "Critical", "out_of_scope" => false, "target_description" => "markdown prose" },
+            { "id" => "pco-2", "position" => 1, "target" => "https://docs.pco.example", "title" => "Web", "criticality" => "None", "out_of_scope" => true, "target_description" => "" }
           ]
         }.to_json,
         200
       ],
-      "https://hackenproof.com/programs-api/companies/pco" => [{ "website_link" => "https://pco.example" }.to_json, 200]
+      "https://hackenproof.com/programs-api/companies/pco" => [{
+        "website_link" => "https://pco.example",
+        "twitter_link" => "https://x.com/pco", "telegram_link" => "",
+        "discord_link" => "https://discord.gg/pco", "linkedin_link" => "",
+        "contact_us_link" => "", "bounty_programs_count" => 2,
+        "vdp_programs_count" => 0, "submissions" => 82, "tvl" => 1000,
+        "kyc" => true, "max_bounty" => 50_000,
+        "created_at" => "November  4, 2026", "last_program_published_at" => nil
+      }.to_json, 200]
     }
     hp.define_singleton_method(:fetch) { |url| hp_responses.fetch(url) }
     hp_progs = hp.scrape
@@ -2332,9 +2727,23 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 2500, hp_pd["views_count"]
     assert_equal "https://github.com/pco/pool", hp_pd["pool_url"]
     assert_nil hp_pd["repo_url"]
-    refute hp_pd.key?("focus_area")
-    assert_equal [{ "target" => "https://app.pco.example", "type" => "Web", "criticality" => "Critical" }], hp.scopes_by_id["hp-private-stats"]["in_scope"]
-    assert_equal [{ "target" => "https://docs.pco.example", "type" => "Web", "criticality" => "None" }], hp.scopes_by_id["hp-private-stats"]["out_of_scope"]
+    assert_equal "## Long markdown policy prose", hp_pd["focus_area"]
+    assert_equal "published", hp_pd["state"]
+    assert_equal "Active", hp_pd["status_name"]
+    assert_equal false, hp_pd["audit_program"]
+    assert_equal 0, hp_pd["hai_reward"]
+    assert_equal 12, hp_pd["hacker_ranks_count"]
+    assert_equal true, hp_pd["program_of_the_week"]
+    assert_equal "https://hackenproof.com/uploads/bounty_program/logo/pco/logo.png", hp_pd["logo_url"]
+    assert_equal "https://x.com/pco", hp_pd["company_twitter_link"]
+    assert_nil hp_pd["company_telegram_link"]
+    assert_equal 2, hp_pd["company_bounty_programs_count"]
+    assert_equal 82, hp_pd["company_submissions"]
+    assert_equal true, hp_pd["company_kyc"]
+    assert_equal "2026-11-04", hp_pd["company_created_at"]
+    assert_nil hp_pd["company_last_program_published_at"]
+    assert_equal [{ "target" => "https://app.pco.example", "type" => "Web", "criticality" => "Critical", "id" => "pco-1", "position" => 0, "target_description" => "markdown prose" }], hp.scopes_by_id["hp-private-stats"]["in_scope"]
+    assert_equal [{ "target" => "https://docs.pco.example", "type" => "Web", "criticality" => "None", "id" => "pco-2", "position" => 1, "target_description" => nil }], hp.scopes_by_id["hp-private-stats"]["out_of_scope"]
 
     # 3. Standoff365: reward tiers, vendor, rating, statistics, scope severity, confirmation-gated omitted from sidecar
     so_http = Object.new
@@ -2379,7 +2788,17 @@ class TestScraperRegressions < Minitest::Test
           "pageProps" => {
             "program" => {
               "id" => 10, "name" => "Demo SO",
-              "vendor" => { "id" => 99, "name" => "Demo Vendor", "shortName" => "dv", "status" => "active", "partnerName" => nil, "partnerId" => 1, "description" => "do not emit" },
+              "firstResponseTargetSeconds" => 3600, "decisionTargetSeconds" => 7200,
+              "payoutTargetSeconds" => nil,
+              "createdAt" => "2024-01-01T00:00:00.123456Z",
+              "updatedAt" => "2026-12-01T00:00:00Z",
+              "contractType" => "competitive", "withContract" => false,
+              "participationFormat" => "team", "canShareRewards" => false,
+              "duplicateRules" => true, "enableVpn" => true,
+              "triageEnabled" => false, "needsKyc" => true,
+              "personalEntrepreneursAllowed" => true,
+              "participantsCount" => 17, "isExternalPartnerProgram" => true,
+              "vendor" => { "id" => 99, "name" => "Demo Vendor", "shortName" => "dv", "status" => "active", "partnerName" => nil, "partnerId" => 1, "created" => "2023-06-01T10:00:00.999Z", "lastModified" => "2026-11-01T10:00:00Z", "publishedAt" => nil, "description" => "do not emit" },
               "rating" => { "status" => "visible", "value" => 4.8 },
               "statistics" => {
                 "reportsAccepted" => 5, "reportsTotal" => 10, "reportsInProgress" => nil,
@@ -2402,7 +2821,7 @@ class TestScraperRegressions < Minitest::Test
       ],
       "https://api.standoff365.com/api/bug-bounty/program/scope?program_id=10&sort=severity" => [
         200,
-        [{ "programId" => 10, "severity" => "critical", "appTypeName" => "Domain", "scope" => "demo.example" }].to_json
+        [{ "id" => 7, "appTypeId" => 2, "programId" => 10, "severity" => "critical", "appTypeName" => "Domain", "scope" => "demo.example" }].to_json
       ],
       "https://bugbounty.standoff365.com/_next/data/#{so_build}/en-US/programs/gated-so.json" => [
         200,
@@ -2427,10 +2846,31 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 4.8, so_open.dig("platform_data", "rating", "value")
     refute so_open.dig("platform_data", "vendor").key?("description")
     assert_equal 3600.5, so_open.dig("platform_data", "statistics", "avg_first_response_seconds")
-    assert_equal [{ "target" => "demo.example", "type" => "Domain", "severity" => "critical" }], so.scopes_by_id["standoff365-10"]["in_scope"]
+    so_pd = so_open["platform_data"]
+    assert_equal 3600, so_pd["first_response_target_seconds"]
+    assert_equal 7200, so_pd["decision_target_seconds"]
+    assert_nil so_pd["payout_target_seconds"]
+    assert_equal false, so_pd["reports_forbidden"]
+    assert_equal true, so_pd["has_triagers"]
+    assert_equal false, so_pd["finished"]
+    assert_equal "2024-01-01T00:00:00Z", so_pd["created_at"]
+    assert_equal "2026-12-01T00:00:00Z", so_pd["updated_at"]
+    assert_equal "competitive", so_pd["contract_type"]
+    assert_equal false, so_pd["with_contract"]
+    assert_equal "team", so_pd["participation_format"]
+    assert_equal true, so_pd["duplicate_rules"]
+    assert_equal true, so_pd["enable_vpn"]
+    assert_equal true, so_pd["needs_kyc"]
+    assert_equal 17, so_pd["participants_count"]
+    assert_equal true, so_pd["is_external_partner_program"]
+    assert_equal "2023-06-01T10:00:00Z", so_pd["vendor"]["created"]
+    assert_equal "2026-11-01T10:00:00Z", so_pd["vendor"]["last_modified"]
+    assert_nil so_pd["vendor"]["published_at"]
+    assert_equal [{ "target" => "demo.example", "type" => "Domain", "severity" => "critical", "id" => 7, "app_type_id" => 2 }], so.scopes_by_id["standoff365-10"]["in_scope"]
     refute so.scopes_by_id.key?("standoff365-11")
 
-    # 4. IssueHunt: platform_data, firstActivated normalized, vrts preserved, scope_group_id in sidecar, empty scope omitted
+    # 4. IssueHunt: platform_data, firstActivated normalized, vrts preserved, scope_group_id in sidecar, empty scope omitted,
+    # scope group description, languages (no prose), organization icon, test form metadata
     ih_http = Object.new
     ih_payload = {
       "page" => 1, "perPage" => 200, "total" => 2,
@@ -2442,14 +2882,23 @@ class TestScraperRegressions < Minitest::Test
           "firstActivated" => "Thu Jul 06 2023 08:47:16 GMT+0000 (Coordinated Universal Time)",
           "cvssVersion" => "v3.1", "replySpeed" => 86_400, "newReportsNb" => 2,
           "creditSystem" => nil,
-          "organization" => { "id" => "org-1", "name" => "DemoCo", "bountyApproved" => true },
+          "organization" => { "id" => "org-1", "name" => "DemoCo", "bountyApproved" => true,
+                              "icon" => "https://api.issuehunt.io/organizations/org-1/avatar" },
+          "contents" => [
+            { "language" => "jp", "description" => "prose jp", "guidelines" => "guide jp" },
+            { "language" => "en", "description" => "prose en", "guidelines" => "guide en" },
+            { "language" => "en", "description" => "dup", "guidelines" => "dup" }
+          ],
+          "testForms" => [
+            { "id" => "tf-1", "title" => "Testing Guidelines for User Accounts", "description" => "## prose", "program" => "aaaa-1111" }
+          ],
           "rewards" => {
             "criticalityRewards" => { "high" => { "from" => 5000, "to" => 30_000 } },
             "vrts" => [{ "criticality" => "medium", "from" => 1000, "to" => 5000 }]
           },
           "scopeGroups" => [
             {
-              "id" => "sg-1", "type" => ["domain"], "identifier" => "app.demo.jp",
+              "id" => "sg-1", "description" => "Demo Access Control", "type" => ["domain"], "identifier" => "app.demo.jp",
               "scopes" => [{ "id" => "s-1", "criticality" => "flex", "vrtId" => nil }]
             }
           ]
@@ -2478,6 +2927,14 @@ class TestScraperRegressions < Minitest::Test
     assert_equal [{ "criticality" => "medium", "from" => 1000, "to" => 5000 }], ih_p1.dig("platform_data", "rewards", "vrts")
     assert_equal [{ "target" => "app.demo.jp", "type" => "domain", "scope_group_id" => "sg-1" }], ih.scopes_by_id["issuehunt-aaaa-1111"]["in_scope"]
     refute ih.scopes_by_id.key?("issuehunt-bbbb-2222")
+    assert_equal "Demo Access Control", ih_p1.dig("platform_data", "scope_groups", 0, "description")
+    assert_equal %w[jp en], ih_p1.dig("platform_data", "languages")
+    assert_equal "https://api.issuehunt.io/organizations/org-1/avatar", ih_p1.dig("platform_data", "organization_icon")
+    assert_equal [{ "id" => "tf-1", "title" => "Testing Guidelines for User Accounts" }], ih_p1.dig("platform_data", "test_forms")
+    ih_p2 = ih_progs.find { |pr| pr["id"] == "issuehunt-bbbb-2222" }
+    assert_equal [], ih_p2.dig("platform_data", "languages")
+    assert_equal [], ih_p2.dig("platform_data", "test_forms")
+    assert_nil ih_p2.dig("platform_data", "organization_icon")
 
     # Cross-repo validation against vdp-atlas validate_platforms.py when checkout is available
     atlas_dir = ENV["ATLAS_REPO_DIR"] || File.expand_path("../../vdp-atlas", __dir__)
@@ -2575,6 +3032,12 @@ class TestScraperRegressions < Minitest::Test
         "isAcceptingDrafts" => true,
         "isBlacklisted" => false,
         "nonTarget" => false,
+        "requireWhitelist" => ["asset-in"],
+        # Object form is defensive only; live activeCampaigns was always [].
+        "activeCampaigns" => [{ "_id" => "camp-1" }],
+        "vaultEnabled" => ["asset-in"],
+        "vpnEnabled" => [],
+        "programProfileImage" => "https://cdn.example.in/logo.png",
         "bountyVals" => { "low" => "0", "medium" => "100", "high" => "250", "critical" => "500" },
         "programAdditionalData" => [
           { "key" => "allowCollab", "value" => ["false"] },
@@ -2645,7 +3108,14 @@ class TestScraperRegressions < Minitest::Test
       "https://bugbase.ai/api/hacktivity/get-program-assets/demo-bounty?current_page=1&limit=100&search_term=" => [
         {
           "assets" => [
-            { "_id" => "asset-in", "url" => "https://app.demo.example.in", "assetType" => "web" },
+            {
+              "_id" => "asset-in", "url" => "https://app.demo.example.in", "assetType" => "web",
+              "assetName" => "Demo App", "labels" => ["Production"], "status" => "active",
+              "updatedAt" => "2025-01-02T04:21:27.280Z", "resolvedBugsCount" => 2,
+              "resolvedBugsPercentage" => 66.67, "totalSubmissions" => 3,
+              "whitelistRequirements" => %w[email phone],
+              "customWhitelistDescription" => "TestFlight ID"
+            },
             { "_id" => "asset-out", "url" => "https://admin.demo.example.in", "assetType" => "api" }
           ],
           "info" => { "next_page" => -1, "total_items" => 2, "total_pages" => 1 }
@@ -2679,8 +3149,38 @@ class TestScraperRegressions < Minitest::Test
     assert_equal({ "allowCollab" => ["false"], "assetEnvironments" => ["AWS"] }, bb_p1.dig("platform_data", "additional_data"))
     assert_equal 2, bb_p1.dig("platform_data", "scope_groups", 0, "asset_count")
     refute bb_p1["platform_data"].key?("program_policy")
-    assert_equal [{ "target" => "https://app.demo.example.in", "type" => "web", "scope_group_id" => "sg-1" }], bb.scopes_by_id["bb-demo-bounty"]["in_scope"]
-    assert_equal [{ "target" => "https://admin.demo.example.in", "type" => "api", "scope_group_id" => "sg-2" }], bb.scopes_by_id["bb-demo-bounty"]["out_of_scope"]
+    assert_equal ["asset-in"], bb_p1.dig("platform_data", "require_whitelist")
+    assert_equal ["camp-1"], bb_p1.dig("platform_data", "active_campaigns")
+    assert_equal ["asset-in"], bb_p1.dig("platform_data", "vault_enabled")
+    assert_equal [], bb_p1.dig("platform_data", "vpn_enabled")
+    assert_equal "https://cdn.example.in/logo.png", bb_p1.dig("platform_data", "logo_url")
+    assert_equal(
+      [{
+        "target" => "https://app.demo.example.in", "type" => "web", "scope_group_id" => "sg-1",
+        "asset_name" => "Demo App", "labels" => ["Production"], "status" => "active",
+        "updated_at" => "2025-01-02T04:21:27Z", "resolved_bugs_count" => 2,
+        "resolved_bugs_percentage" => 66.67, "total_submissions" => 3,
+        "whitelist_requirements" => %w[email phone],
+        "custom_whitelist_description" => "TestFlight ID"
+      }],
+      bb.scopes_by_id["bb-demo-bounty"]["in_scope"]
+    )
+    assert_equal(
+      [{
+        "target" => "https://admin.demo.example.in", "type" => "api", "scope_group_id" => "sg-2",
+        "asset_name" => nil, "labels" => [], "status" => nil, "updated_at" => nil,
+        "resolved_bugs_count" => nil, "resolved_bugs_percentage" => nil,
+        "total_submissions" => nil, "whitelist_requirements" => nil,
+        "custom_whitelist_description" => nil
+      }],
+      bb.scopes_by_id["bb-demo-bounty"]["out_of_scope"]
+    )
+    # Detail payload without the new keys: empty id lists, null logo
+    assert_equal [], bb_p2.dig("platform_data", "require_whitelist")
+    assert_equal [], bb_p2.dig("platform_data", "active_campaigns")
+    assert_equal [], bb_p2.dig("platform_data", "vault_enabled")
+    assert_equal [], bb_p2.dig("platform_data", "vpn_enabled")
+    assert_nil bb_p2.dig("platform_data", "logo_url")
 
     assert_equal "paused", bb_p2["submission_state"]
     assert_nil bb_p2["scope_in_count"]
@@ -2762,6 +3262,8 @@ class TestScraperRegressions < Minitest::Test
     assert_nil sf_vdp["scope_out_count"]
     assert_equal 0, sf_vdp.dig("platform_data", "scopes_count")
     assert_equal "2025-03-07T07:53:00Z", sf_vdp.dig("platform_data", "start_date_time")
+    assert_equal true, sf_vdp["managed"]
+    assert_equal true, sf_bb["managed"]
     assert_equal true, sf_bb["offers_bounties"]
     assert_equal "Swiss Org", sf_bb.dig("platform_data", "organization_name")
     assert_nil sf_bb.dig("platform_data", "scopes_count")
@@ -2825,6 +3327,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "2025-12-08T00:00:00Z", parsed_cards[0].dig("platform_data", "start_date_time")
     assert_nil parsed_cards[0].dig("platform_data", "end_date_time")
     assert_equal "2027-12-31T00:00:00Z", parsed_cards[1].dig("platform_data", "end_date_time")
+    assert_equal [true, true], parsed_cards.map { |c| c["managed"] }
 
     # Cross-repo validation against vdp-atlas validate_platforms.py
     atlas_dir = ENV["ATLAS_REPO_DIR"] || File.expand_path("../../vdp-atlas", __dir__)
@@ -3037,6 +3540,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 23, wp.dig("platform_data", "rewarded_reports")
     assert_equal 2, wp["scope_in_count"]
     assert_equal "Android App", wh.scopes_by_id["wh-locker"]["in_scope"][1]["name"]
+    assert_equal "android", wh.scopes_by_id["wh-locker"]["in_scope"][1]["type"]
     assert_equal "https://play.google.com/store/apps/details?id=com.cystack.locker", wh.scopes_by_id["wh-locker"]["in_scope"][1]["target"]
 
     # --- RedStorm ---

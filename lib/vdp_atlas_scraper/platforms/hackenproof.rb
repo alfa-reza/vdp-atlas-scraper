@@ -44,7 +44,7 @@ module VdpAtlasScraper
         @failed_ids = []
         @scopes_by_id = {}
         @http = HttpClient.new(pacing: 0.5)
-        @company_websites = {}
+        @companies = {}
         programs = []
         seen = {}
 
@@ -141,7 +141,13 @@ module VdpAtlasScraper
           next if target.empty?
 
           stype = presence(s["title"]) || "other"
-          asset = Model.asset(target, stype, criticality: presence(s["criticality"]))
+          asset = Model.asset(
+            target, stype,
+            criticality: presence(s["criticality"]),
+            id: presence(s["id"]),
+            position: int_or_nil(s["position"]),
+            target_description: presence(s["target_description"])
+          )
           if s["out_of_scope"]
             scope_out << asset
           else
@@ -155,7 +161,8 @@ module VdpAtlasScraper
         company = detail["company"].is_a?(Hash) ? detail["company"] : {}
         company_slug = presence(company["slug"])
         company_name = presence(company["company_name"])
-        website = company_slug ? fetch_company_website(company_slug) : nil
+        company_data = company_slug ? fetch_company(company_slug) : {}
+        website = company_data["website"]
 
         is_vdp = src[:kind] == :vdp || detail["program_type"].to_s.strip.downcase == "vdp"
         offers_bounties, reward_min, reward_max, reward_currency = bounty_info(item, detail, is_vdp)
@@ -187,16 +194,39 @@ module VdpAtlasScraper
           scope_out_count: scope_out.length,
           submission_state: derive_submission_state(item, detail),
           managed: managed,
-          platform_data: build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw)
+          platform_data: build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw, company_data)
         )
       end
 
-      def build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw)
+      def build_platform_data(item, detail, slug, company_slug, company_name, managed_by_raw, company_data)
         {
           "slug" => slug,
           "company_slug" => company_slug,
           "company_name" => company_name,
+          "company_twitter_link" => company_data["company_twitter_link"],
+          "company_telegram_link" => company_data["company_telegram_link"],
+          "company_discord_link" => company_data["company_discord_link"],
+          "company_linkedin_link" => company_data["company_linkedin_link"],
+          "company_contact_us_link" => company_data["company_contact_us_link"],
+          "company_bounty_programs_count" => company_data["company_bounty_programs_count"],
+          "company_vdp_programs_count" => company_data["company_vdp_programs_count"],
+          "company_submissions" => company_data["company_submissions"],
+          "company_tvl" => company_data["company_tvl"],
+          "company_kyc" => company_data["company_kyc"],
+          "company_max_bounty" => company_data["company_max_bounty"],
+          "company_created_at" => company_data["company_created_at"],
+          "company_last_program_published_at" => company_data["company_last_program_published_at"],
           "program_type" => presence(pick(detail, item, "program_type")),
+          "state" => presence(pick(detail, item, "state")),
+          "status_name" => status_name(detail, item),
+          "audit_program" => bool_or_nil(pick(detail, item, "audit_program")),
+          "deposit" => bool_or_nil(pick(detail, item, "deposit")),
+          "hai_reward" => num_or_nil(pick(detail, item, "hai_reward")),
+          "hacker_ranks_count" => nonneg_int_or_nil(pick(detail, item, "hacker_ranks_count")),
+          "new_program" => bool_or_nil(pick(detail, item, "new_program")),
+          "program_of_the_week" => bool_or_nil(pick(detail, item, "program_of_the_week")),
+          "logo_url" => normalize_logo_url(pick(detail, item, "logo")),
+          "focus_area" => presence(pick(detail, item, "focus_area")),
           "private" => bool_or_nil(pick(detail, item, "private")),
           "managed_by_company_name" => managed_by_raw,
           "kyc_required" => bool_or_nil(pick(detail, item, "kyc_required")),
@@ -227,6 +257,12 @@ module VdpAtlasScraper
         return detail[key] if detail.key?(key) && !detail[key].nil?
 
         item[key]
+      end
+
+      def status_name(detail, item)
+        detail_status = detail["status"].is_a?(Hash) ? detail["status"]["name"] : nil
+        item_status = item["status"].is_a?(Hash) ? item["status"]["name"] : nil
+        presence(detail_status) || presence(item_status)
       end
 
       def map_rewards(raw)
@@ -300,6 +336,7 @@ module VdpAtlasScraper
 
       def int_or_nil(val)
         return val if val.is_a?(Integer)
+        return val.to_i if val.is_a?(Float) && val.finite? && val == val.truncate
         return nil unless val.is_a?(String)
 
         s = val.strip
@@ -363,22 +400,49 @@ module VdpAtlasScraper
         "open"
       end
 
-      def fetch_company_website(company_slug)
-        return @company_websites[company_slug] if @company_websites.key?(company_slug)
+      # The company payload is already fetched for the website; keep its
+      # structured metadata instead of discarding it. A 404 company yields
+      # an empty hash, so every company_* field (and website) is null.
+      def fetch_company(company_slug)
+        return @companies[company_slug] if @companies.key?(company_slug)
 
         url = "#{BASE_URL}/companies/#{URI.encode_www_form_component(company_slug)}"
         body, status = fetch(url)
         if status == 404
-          @company_websites[company_slug] = nil
-          return nil
+          @companies[company_slug] = {}
+          return {}
         end
         raise "fetch company #{company_slug}: status #{status}" unless status == 200
 
         data = JSON.parse(body)
         raise "unexpected company payload for #{company_slug}" unless data.is_a?(Hash)
 
-        website = normalize_website(data["website_link"])
-        @company_websites[company_slug] = website
+        @companies[company_slug] = {
+          "website" => normalize_website(data["website_link"]),
+          "company_twitter_link" => normalize_website(data["twitter_link"]),
+          "company_telegram_link" => normalize_website(data["telegram_link"]),
+          "company_discord_link" => normalize_website(data["discord_link"]),
+          "company_linkedin_link" => normalize_website(data["linkedin_link"]),
+          "company_contact_us_link" => normalize_website(data["contact_us_link"]),
+          "company_bounty_programs_count" => nonneg_int_or_nil(data["bounty_programs_count"]),
+          "company_vdp_programs_count" => nonneg_int_or_nil(data["vdp_programs_count"]),
+          "company_submissions" => nonneg_int_or_nil(data["submissions"]),
+          "company_tvl" => num_or_nil(data["tvl"]),
+          "company_kyc" => bool_or_nil(data["kyc"]),
+          "company_max_bounty" => num_or_nil(data["max_bounty"]),
+          "company_created_at" => normalize_date(data["created_at"]),
+          "company_last_program_published_at" => normalize_date(data["last_program_published_at"])
+        }
+      end
+
+      def normalize_logo_url(raw)
+        val = presence(raw)
+        return nil if val.nil?
+
+        unless val.match?(%r{\Ahttps?://}i)
+          val = "https://hackenproof.com/#{val.sub(%r{\A/+}, '')}"
+        end
+        normalize_website(val)
       end
 
       def normalize_website(raw)

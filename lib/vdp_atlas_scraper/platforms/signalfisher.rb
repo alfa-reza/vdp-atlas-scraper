@@ -12,6 +12,10 @@ module VdpAtlasScraper
     # /public/engagements?id=<id> returns scopes: [], and
     # /public/engagements/public/list and /public/engagements/public?id=<id> omit scopes.
     # Consequently, scope_in_count and scope_out_count stay null and scopes_by_id stays empty.
+    # Programs are managed: SignalFisher develops and manages its testing
+    # programs (including expert-led triage) rather than offering a
+    # self-serve listing, so both the JSON and Firecrawl paths emit
+    # managed: true.
     class SignalFisher
       def self.platform_name
         "bugbountych"
@@ -193,7 +197,7 @@ module VdpAtlasScraper
               scope_in_count: nil,
               scope_out_count: nil,
               submission_state: "open",
-              managed: false,
+              managed: true,
               platform_data: {
                 "native_id" => native_id,
                 "organization_name" => org_name,

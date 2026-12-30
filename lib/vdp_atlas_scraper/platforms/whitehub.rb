@@ -217,6 +217,13 @@ module VdpAtlasScraper
 
         scope_in = []
         scope_out = []
+        # The structured targets table is the authoritative scope source.
+        # When it is absent (including a redirect back to the detail page or
+        # a 404) and the page does not explicitly say there are no targets,
+        # scope is unknown: counts stay null and no sidecar entry is
+        # recorded, rather than claiming zero targets. An explicit
+        # "No targets listed" page is a known empty scope (counts 0).
+        targets_known = false
         targets_url = "https://whitehub.net/en/programs/#{slug}/targets"
         begin
           tbody, tstatus = fetch(targets_url)
@@ -224,16 +231,19 @@ module VdpAtlasScraper
           raise "fetch targets #{slug}: #{e.message}"
         end
         if tstatus == 200
-          scope_in, scope_out = parse_targets_html(tbody)
-          if scope_in.empty? && scope_out.empty?
-            scope_in, scope_out = parse_targets_table(visible_lines(tbody))
+          scope_in, scope_out, targets_known = parse_targets_html(tbody)
+          unless targets_known
+            scope_in, scope_out, targets_known = parse_targets_table(visible_lines(tbody))
           end
+          targets_known ||= no_targets_listed?(tbody)
         elsif tstatus != 404
           raise "fetch targets #{slug}: status #{tstatus}"
         end
-        pol_in, pol_out = policy_scope(lines)
-        scope_in = merge_assets(scope_in, pol_in, scope_out)
-        scope_out = merge_assets(scope_out, pol_out, scope_in)
+        if targets_known
+          pol_in, pol_out = policy_scope(lines)
+          scope_in = merge_assets(scope_in, pol_in, scope_out)
+          scope_out = merge_assets(scope_out, pol_out, scope_in)
+        end
 
         reward_tiers = []
         bounty_url = "https://whitehub.net/en/programs/#{slug}/bounty"
@@ -271,7 +281,9 @@ module VdpAtlasScraper
         pid = "wh-#{slug}"
         listing = @listing_meta[slug] || {}
 
-        Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
+        if targets_known
+          Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
+        end
 
         platform_data = {
           "slug" => slug,
@@ -304,8 +316,8 @@ module VdpAtlasScraper
           reward_max: reward_max,
           reward_currency: reward_currency,
           safe_harbor: "unknown",
-          scope_in_count: scope_in.length,
-          scope_out_count: scope_out.length,
+          scope_in_count: targets_known ? scope_in.length : nil,
+          scope_out_count: targets_known ? scope_out.length : nil,
           submission_state: submission_state,
           managed: !!header[:managed_by_whitehub],
           platform_data: platform_data
@@ -424,21 +436,27 @@ module VdpAtlasScraper
         tiers
       end
 
+      # Returns [in_scope, out_scope, targets_known]. targets_known is
+      # false when no targets table is present, so callers can emit null
+      # counts instead of a fabricated zero.
       def parse_targets_html(html)
         tbl_m = html.match(/<table[^>]*class="[^"]*\btargets-table\b[^"]*"[^>]*>(.*?)<\/table>/m)
-        return [[], []] unless tbl_m
+        return [[], [], false] unless tbl_m
 
         tbody_m = tbl_m[1].match(/<tbody[^>]*>(.*?)<\/tbody>/m)
-        return [[], []] unless tbody_m
+        return [[], [], false] unless tbody_m
 
         in_scope = []
         out_scope = []
         seen_in = {}
         seen_out = {}
+        data_rows = 0
 
         tbody_m[1].scan(/<tr[^>]*>(.*?)<\/tr>/m) do |tr_inner|
           tds = tr_inner[0].scan(/<td[^>]*>(.*?)<\/td>/m).map { |m| m[0] }
           next if tds.length < 3
+
+          data_rows += 1
 
           name_cell = tds[0]
           type_label = clean_inline(tds[1])
@@ -466,7 +484,14 @@ module VdpAtlasScraper
           end
         end
 
-        [in_scope, out_scope]
+        # A table whose data rows all failed to parse is not evidence of
+        # an empty scope.
+        known = data_rows.zero? || !(in_scope.empty? && out_scope.empty?)
+        [in_scope, out_scope, known]
+      end
+
+      def no_targets_listed?(html)
+        visible_lines(html).any? { |ln| ln.match?(/\Ano targets(?: listed)?\.?\z/i) }
       end
 
       def derive_rewards(reward_tiers:, bounty_fallback:, detail_text:)
@@ -702,10 +727,11 @@ module VdpAtlasScraper
             break
           end
         end
-        return [in_scope, out_scope] if start.negative?
+        return [in_scope, out_scope, false] if start.negative?
 
         seen_in = {}
         seen_out = {}
+        data_rows = 0
         i = start
         while i + 2 < lines.length
           status = norm_line(lines[i + 2])
@@ -715,6 +741,7 @@ module VdpAtlasScraper
             i += 1
             next
           end
+          data_rows += 1
           asset = classify_target(lines[i], lines[i + 1], name: lines[i])
           if asset
             key = "#{asset['target']}\x00#{asset['type']}"
@@ -729,9 +756,44 @@ module VdpAtlasScraper
           end
           i += 3
         end
-        [in_scope, out_scope]
+        known = data_rows.zero? || !(in_scope.empty? && out_scope.empty?)
+        [in_scope, out_scope, known]
       end
 
+      # Maps WhiteHub's explicit Type column onto the emitted asset type.
+      # Returns nil for an absent or unrecognized label, and "web" for
+      # website-like labels (refined to "domain" for bare domains below).
+      def explicit_asset_type(type_label)
+        label = type_label.to_s.strip.downcase.split.join(" ")
+        return nil if label.empty?
+
+        case label
+        when "website", "web", "url", "domain", "wildcard" then "web"
+        when "android", "android app" then "android"
+        when "ios", "ios app" then "ios"
+        when "desktop", "desktop app", "desktop software", "extension" then "desktop"
+        when "source code", "sourcecode", "source", "code", "repository" then "source_code"
+        when "api" then "api"
+        when "mobile", "mobile app", "package", "bundle" then "mobile"
+        when "other" then "other"
+        else
+          if label.match?(/\bandroid\b/) then "android"
+          elsif label.match?(/\bios\b/) then "ios"
+          elsif label.match?(/source\s*code/) then "source_code"
+          elsif label.match?(/\bdesktop\b/) then "desktop"
+          elsif label.match?(/\bapi\b/) then "api"
+          elsif label.match?(/website|\bweb\b/) then "web"
+          elsif label.match?(MOBILE_LABEL_RE) then "mobile"
+          elsif label.match?(/\bother\b/) then "other"
+          end
+        end
+      end
+
+      # Every structured targets-table row is preserved, including
+      # non-HTTP entries such as "Desktop Software" or "Testing
+      # WhiteHub". The explicit Type column wins over URL shape, so a
+      # store or repository link typed Android/iOS/Desktop/Source Code
+      # is not flattened to "web".
       def classify_target(target, type_label, name: nil)
         t = target.to_s.strip.sub(/[.,;:]+\z/, "")
         return nil if t.empty?
@@ -741,21 +803,41 @@ module VdpAtlasScraper
         nm = name.to_s.strip
         nm = t if nm.empty?
 
+        explicit = explicit_asset_type(tl)
         lower = t.downcase
-        if lower.start_with?("http://") || lower.start_with?("https://")
-          cleaned = clean_url(t)
-          return nil if Country.raw_host_of(cleaned).empty?
+        is_url = lower.start_with?("http://") || lower.start_with?("https://")
+        valid_url = is_url && !Country.raw_host_of(clean_url(t)).empty?
+        mobile_package = tl.to_s.match?(MOBILE_LABEL_RE) && looks_like_package_id?(t)
+        bare_domain = !is_url && t.match?(BARE_DOMAIN_RE) && !mobile_package
 
-          return Model.asset(cleaned, "web", name: nm, type_label: tl)
-        end
-        if tl.to_s.match?(MOBILE_LABEL_RE) && looks_like_package_id?(t)
-          return Model.asset(t, "mobile", name: nm, type_label: tl)
-        end
-        if t.match?(BARE_DOMAIN_RE)
-          return Model.asset(t.downcase, "domain", name: nm, type_label: tl)
+        # A malformed URL keeps its display name as the target instead of
+        # dropping the row. Package/bundle ids keep their original case.
+        target_value = if valid_url
+                         clean_url(t)
+                       elsif is_url
+                         nm
+                       elsif bare_domain && (explicit.nil? || explicit == "web")
+                         t.downcase
+                       else
+                         t
+                       end
+
+        type = explicit
+        if type.nil? || type == "web"
+          type = if valid_url
+                   "web"
+                 elsif mobile_package
+                   "mobile"
+                 elsif bare_domain
+                   "domain"
+                 elsif explicit == "web"
+                   "web"
+                 else
+                   "other"
+                 end
         end
 
-        nil
+        Model.asset(target_value, type, name: nm, type_label: tl)
       end
 
       def policy_scope(lines)
@@ -845,13 +927,12 @@ module VdpAtlasScraper
       def merge_assets(base, extra, other)
         base = base ? base.dup : []
         seen = {}
-        base.each { |a| seen["#{a['target']}\x00#{a['type']}"] = true }
-        other.each { |a| seen["#{a['target']}\x00#{a['type']}"] = true }
+        base.each { |a| seen[a["target"]] = true }
+        other.each { |a| seen[a["target"]] = true }
         extra.each do |a|
-          key = "#{a['target']}\x00#{a['type']}"
-          next if seen[key]
+          next if seen[a["target"]]
 
-          seen[key] = true
+          seen[a["target"]] = true
           base << a
         end
         base
@@ -880,6 +961,8 @@ module VdpAtlasScraper
 
       def derive_website(scope_in)
         scope_in.each do |a|
+          next unless %w[web domain].include?(a["type"])
+
           lower = a["target"].to_s.strip.downcase
           next unless lower.start_with?("http://") || lower.start_with?("https://")
 

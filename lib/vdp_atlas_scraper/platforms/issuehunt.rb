@@ -182,6 +182,9 @@ module VdpAtlasScraper
           "organization_id" => presence(org["id"]),
           "organization_name" => presence(org["name"]),
           "organization_bounty_approved" => bool_or_nil(org["bountyApproved"]),
+          "organization_icon" => normalize_url(org["icon"]),
+          "languages" => map_languages(item["contents"]),
+          "test_forms" => map_test_forms(item["testForms"]),
           "program_type" => item["type"].to_s.strip.downcase,
           "visibility" => item["visibility"].to_s.strip.downcase,
           "activated" => bool_or_nil(item["activated"]),
@@ -243,11 +246,45 @@ module VdpAtlasScraper
 
           {
             "id" => presence(group["id"]),
+            "description" => presence(group["description"]),
             "types" => Array(group["type"]).filter_map { |t| presence(t) },
             "identifier" => presence(group["identifier"]),
             "scopes" => scopes
           }
         end
+      end
+
+      # Available content languages only; the description/guidelines prose
+      # in contents[] is not emitted. First-seen order, deduplicated.
+      def map_languages(raw)
+        Array(raw).filter_map do |c|
+          presence(c["language"]) if c.is_a?(Hash)
+        end.uniq
+      end
+
+      # Test-form metadata only; the description prose is not emitted.
+      def map_test_forms(raw)
+        Array(raw).filter_map do |t|
+          next unless t.is_a?(Hash)
+
+          {
+            "id" => presence(t["id"]),
+            "title" => presence(t["title"])
+          }
+        end
+      end
+
+      def normalize_url(raw)
+        val = presence(raw)
+        return nil if val.nil? || val.match?(/\s/)
+
+        uri = URI.parse(val)
+        return nil unless %w[http https].include?(uri.scheme&.downcase)
+        return nil if uri.host.to_s.empty?
+
+        val
+      rescue URI::InvalidURIError
+        nil
       end
 
       def presence(value)

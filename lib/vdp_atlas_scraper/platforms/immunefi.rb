@@ -46,18 +46,31 @@ module VdpAtlasScraper
             end
           end
 
+          # hideAssetsInScope: the program exists but its scope is not
+          # public, so the count is honestly null and no sidecar entry is
+          # recorded (an empty list would claim a known zero scope).
+          hidden_scope = p["hideAssetsInScope"] == true
           scope_in = []
           targets = []
-          Array(p["assets"]).each do |a|
-            next unless a.is_a?(Hash)
+          unless hidden_scope
+            Array(p["assets"]).each do |a|
+              next unless a.is_a?(Hash)
 
-            asset_url = a["url"].to_s
-            next if asset_url.empty?
+              asset_url = a["url"].to_s
+              next if asset_url.empty?
 
-            t = a["type"].to_s
-            t = "other" if t.empty?
-            scope_in << Model.asset(asset_url, t, is_primacy_of_impact: bool_or_nil(a["isPrimacyOfImpact"]))
-            targets << asset_url
+              t = a["type"].to_s
+              t = "other" if t.empty?
+              scope_in << Model.asset(
+                asset_url, t,
+                is_primacy_of_impact: bool_or_nil(a["isPrimacyOfImpact"]),
+                id: presence(a["id"]),
+                added_at: normalize_iso_utc(a["addedAt"]),
+                revision: nonneg_int_or_nil(a["revision"]),
+                description: presence(a["description"])
+              )
+              targets << asset_url
+            end
           end
           scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
 
@@ -77,15 +90,14 @@ module VdpAtlasScraper
 
           max_bounty = p["maxBounty"].is_a?(Numeric) ? p["maxBounty"] : 0
           max_bounty = max_bounty.to_i if max_bounty.is_a?(Float) && max_bounty.finite? && max_bounty == max_bounty.truncate
-          reward_max = nil
-          currency = nil
-          if max_bounty.positive?
-            reward_max = max_bounty
-            currency = "USD"
-          end
+          reward_max = max_bounty.positive? ? max_bounty : nil
+          reward_min = derive_reward_min(p["rewards"], reward_max)
+          currency = (reward_min || reward_max) ? "USD" : nil
 
           pid = "im-#{slug}"
-          Model.record_scope(@scopes_by_id, pid, scope_in, [], has_reward_max: !reward_max.nil?)
+          unless hidden_scope
+            Model.record_scope(@scopes_by_id, pid, scope_in, [], has_reward_max: !reward_max.nil?)
+          end
 
           programs << Model.program(
             id: pid,
@@ -96,14 +108,14 @@ module VdpAtlasScraper
             country_code: Country.derive(targets, website: website),
             country_basis: "domain",
             org_type: OrgType.derive(targets, website: website),
-            offers_bounties: max_bounty.positive?,
-            reward_min: nil,
+            offers_bounties: max_bounty.positive? || !reward_min.nil?,
+            reward_min: reward_min,
             reward_max: reward_max,
             reward_currency: currency,
             safe_harbor: "unknown",
             submission_state: state,
             managed: true,
-            scope_in_count: scope_in.length,
+            scope_in_count: hidden_scope ? nil : scope_in.length,
             scope_out_count: nil,
             platform_data: build_platform_data(p, slug)
           )
@@ -137,8 +149,62 @@ module VdpAtlasScraper
           "immunefi_standard" => bool_or_nil(p["immunefiStandard"]),
           "responsible_publication_category" => presence(p["responsiblePublicationCategory"]),
           "ten_percent_economic_rule" => bool_or_nil(p["tenPercentEconomicRule"]),
+          "eligibility_criteria" => string_array(p["eligibilityCriteria"]),
+          "poc_per_type_and_severity" => string_array(p["pocPerTypeAndSeverity"]),
+          "primary_payment_wallet" => presence(p["primaryPaymentWallet"]),
+          "logo_url" => normalize_url(p["logo"]),
+          "audits" => map_audits(p["audits"]),
+          "known_issues" => map_known_issues(p["knownIssues"]),
           "rewards" => map_rewards(p["rewards"])
         }
+      end
+
+      # Core reward_min: the smallest stated payable amount across reward
+      # rows. Range-model rows state a floor in minReward, fixed-model rows
+      # state the amount in fixedReward; both are lower bounds, so the
+      # minimum of the positive values is the program floor. Null, zero,
+      # negative, and non-numeric values are ignored. Returns nil when no
+      # row states a floor, and also when the derived floor exceeds the
+      # stated reward_max (inconsistent source data; an honest null beats
+      # an inverted range).
+      def derive_reward_min(raw_rewards, reward_max)
+        candidates = Array(raw_rewards).filter_map do |r|
+          next unless r.is_a?(Hash)
+
+          [num_or_nil(r["minReward"]), num_or_nil(r["fixedReward"])]
+        end.flatten.select { |v| v.is_a?(Numeric) && v.positive? }
+        floor = candidates.min
+        return nil if floor.nil?
+        return nil if reward_max && floor > reward_max
+
+        floor
+      end
+
+      def map_audits(raw)
+        Array(raw).filter_map do |a|
+          next unless a.is_a?(Hash)
+
+          {
+            "id" => presence(a["id"]),
+            "url" => normalize_url(a["url"]),
+            "auditor" => presence(a["auditor"]),
+            "date" => normalize_iso_utc(a["date"])
+          }
+        end
+      end
+
+      def map_known_issues(raw)
+        Array(raw).filter_map do |k|
+          next unless k.is_a?(Hash)
+
+          {
+            "id" => int_or_nil(k["id"]),
+            "link" => normalize_url(k["link"]),
+            "description" => presence(k["description"]),
+            "last_updated_at" => normalize_iso_utc(k["lastUpdatedAt"]),
+            "related_impact_in_scope" => presence(k["relatedImpactInScope"])
+          }
+        end
       end
 
       def map_rewards(raw)
@@ -178,6 +244,16 @@ module VdpAtlasScraper
         return nil if value.is_a?(Float) && !value.finite?
 
         value.is_a?(Float) && value == value.truncate ? value.to_i : value
+      end
+
+      def int_or_nil(value)
+        v = num_or_nil(value)
+        v.is_a?(Integer) ? v : nil
+      end
+
+      def nonneg_int_or_nil(value)
+        v = int_or_nil(value)
+        v && v >= 0 ? v : nil
       end
 
       def string_array(value)

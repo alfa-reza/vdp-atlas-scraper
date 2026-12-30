@@ -216,7 +216,26 @@ module VdpAtlasScraper
           "finished_at" => normalize_iso_utc(pick(detail_prog, item, "finishedAt")),
           "archived_at" => normalize_iso_utc(pick(detail_prog, item, "archivedAt")),
           "rating" => map_rating(pick(detail_prog, item, "rating")),
-          "statistics" => map_statistics(detail_prog["statistics"])
+          "statistics" => map_statistics(detail_prog["statistics"]),
+          "first_response_target_seconds" => nonneg_int_or_nil(pick(detail_prog, item, "firstResponseTargetSeconds")),
+          "decision_target_seconds" => nonneg_int_or_nil(pick(detail_prog, item, "decisionTargetSeconds")),
+          "payout_target_seconds" => nonneg_int_or_nil(pick(detail_prog, item, "payoutTargetSeconds")),
+          "reports_forbidden" => bool_or_nil(pick(detail_prog, item, "reportsForbidden")),
+          "has_triagers" => bool_or_nil(pick(detail_prog, item, "hasTriagers")),
+          "finished" => bool_or_nil(pick(detail_prog, item, "finished")),
+          "created_at" => normalize_iso_utc(pick(detail_prog, item, "createdAt")),
+          "updated_at" => normalize_iso_utc(pick(detail_prog, item, "updatedAt")),
+          "contract_type" => presence(pick(detail_prog, item, "contractType")),
+          "with_contract" => bool_or_nil(pick(detail_prog, item, "withContract")),
+          "participation_format" => presence(pick(detail_prog, item, "participationFormat")),
+          "can_share_rewards" => bool_or_nil(pick(detail_prog, item, "canShareRewards")),
+          "duplicate_rules" => bool_or_nil(pick(detail_prog, item, "duplicateRules")),
+          "enable_vpn" => bool_or_nil(pick(detail_prog, item, "enableVpn")),
+          "triage_enabled" => bool_or_nil(pick(detail_prog, item, "triageEnabled")),
+          "needs_kyc" => bool_or_nil(pick(detail_prog, item, "needsKyc")),
+          "personal_entrepreneurs_allowed" => bool_or_nil(pick(detail_prog, item, "personalEntrepreneursAllowed")),
+          "participants_count" => nonneg_int_or_nil(pick(detail_prog, item, "participantsCount")),
+          "is_external_partner_program" => bool_or_nil(pick(detail_prog, item, "isExternalPartnerProgram"))
         }
       end
 
@@ -250,7 +269,10 @@ module VdpAtlasScraper
             "short_name" => presence(detail_vendor["shortName"]),
             "status" => presence(detail_vendor["status"]),
             "partner_name" => presence(detail_vendor["partnerName"]),
-            "partner_id" => int_or_nil(detail_vendor["partnerId"])
+            "partner_id" => int_or_nil(detail_vendor["partnerId"]),
+            "created" => normalize_iso_utc(detail_vendor["created"]),
+            "last_modified" => normalize_iso_utc(detail_vendor["lastModified"]),
+            "published_at" => normalize_iso_utc(detail_vendor["publishedAt"])
           }
         end
 
@@ -265,7 +287,10 @@ module VdpAtlasScraper
           "short_name" => nil,
           "status" => vstatus,
           "partner_name" => nil,
-          "partner_id" => nil
+          "partner_id" => nil,
+          "created" => nil,
+          "last_modified" => nil,
+          "published_at" => nil
         }
       end
 
@@ -327,11 +352,15 @@ module VdpAtlasScraper
       end
 
       def int_or_nil(value)
-        value.is_a?(Integer) ? value : nil
+        return value if value.is_a?(Integer)
+        return value.to_i if value.is_a?(Float) && value.finite? && value == value.truncate
+
+        nil
       end
 
       def nonneg_int_or_nil(value)
-        value.is_a?(Integer) && value >= 0 ? value : nil
+        i = int_or_nil(value)
+        i && i >= 0 ? i : nil
       end
 
       def normalize_iso_utc(val)
@@ -369,6 +398,8 @@ module VdpAtlasScraper
           # still in-scope; only switch to out-of-scope on explicit markers.
           app_type = presence(row["appTypeName"]) || "other"
           severity = presence(row["severity"])
+          row_id = int_or_nil(row["id"])
+          app_type_id = int_or_nil(row["appTypeId"])
           mode = :in
           row["scope"].to_s.split(/\r?\n/).each do |raw_line|
             line = raw_line.strip
@@ -389,7 +420,7 @@ module VdpAtlasScraper
 
               unless seen_out[target]
                 seen_out[target] = true
-                out_items << Model.asset(target, app_type, severity: severity)
+                out_items << Model.asset(target, app_type, severity: severity, id: row_id, app_type_id: app_type_id)
               end
               next
             end
@@ -397,12 +428,12 @@ module VdpAtlasScraper
             if mode == :out
               unless seen_out[line]
                 seen_out[line] = true
-                out_items << Model.asset(line, app_type, severity: severity)
+                out_items << Model.asset(line, app_type, severity: severity, id: row_id, app_type_id: app_type_id)
               end
             else
               unless seen_in[line]
                 seen_in[line] = true
-                in_items << Model.asset(line, app_type, severity: severity)
+                in_items << Model.asset(line, app_type, severity: severity, id: row_id, app_type_id: app_type_id)
               end
             end
           end

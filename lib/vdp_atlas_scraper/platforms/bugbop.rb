@@ -31,7 +31,7 @@ module VdpAtlasScraper
 
       NON_ASSET_HEADING_RE = /\A(?:vulnerabilities(?:\s+we(?:'|’)?re\s+interested\s+in|\s+out[- ]?of[- ]?scope)?|priority\s+findings|ineligible\s+findings|excluded\s+findings|out[- ]?of[- ]?scope\s+activities(?:\s+and\s+findings)?|known\s+issues|trust\s+model|rewards?|submission\s+guidelines|rate\s+limits?(?:\s*(?:&|and)\s*testing\s+constraints?)?|testing\s+rules|our\s+commitment|disclosure(?:\s+policy)?|legal\s+safe\s+harbou?r|safe\s+harbou?r|reporting(?:\s+and\s+response|\s+a\s+vulnerability|\s+guidelines)?|before\s+you\s+(?:start|test)|test\s+accounts|platform\s+overview|award\s+eligibility|research\s+guidelines|discretion|additional\s+permissions|agent\s+skills|policy\s+updates|welcome|exclusions)\z/i
 
-      ASSET_IN_HEADING_RE = /\A(?:in[- ]?scope(?:\s+assets?)?|testing\s+scope)\b/i
+      ASSET_IN_HEADING_RE = /\A(?:in[- ]?scope(?:\s+assets?)?|testing\s+scope|where\s+to\s+test)\b/i
       ASSET_OUT_HEADING_RE = /\A(?:out[- ]?of[- ]?scope\s+assets?|out\s+of\s+scope|excluded\s+systems(?:\s+and\s+code)?)\z/i
       MIXED_OUT_HEADING_RE = /\Aout[- ]?of[- ]?scope\b/i
 
@@ -218,13 +218,22 @@ module VdpAtlasScraper
       end
 
       def extract_detail_name(html)
-        m = html.match(%r{<p class="text-xl font-bold text-gray-900[^"]*">(.*?)</p>}m)
-        return clean_text(m[1]) if m
+        # The program name is the page header <h1>; the <title> appends a
+        # " Bug Bounty | Bugbop" style suffix. Prefer the styled header
+        # <h1> so an <h1> inside the program description cannot win, then
+        # the legacy styled <p>, then the first <h1> on the page.
+        m = html.match(%r{<h1 class="[^"]*text-xl font-bold text-gray-900[^"]*">(.*?)</h1>}m) ||
+            html.match(%r{<p class="text-xl font-bold text-gray-900[^"]*">(.*?)</p>}m) ||
+            html.match(%r{<h1[^>]*>(.*?)</h1>}m)
+        if m
+          txt = clean_text(m[1])
+          return txt unless txt.empty?
+        end
 
         title_m = html.match(%r{<title>(.*?)</title>}m)
         return nil unless title_m
 
-        txt = clean_text(title_m[1])
+        txt = clean_text(title_m[1]).sub(/\s*\|\s*Bugbop\z/i, "").strip
         txt.empty? ? nil : txt
       end
 

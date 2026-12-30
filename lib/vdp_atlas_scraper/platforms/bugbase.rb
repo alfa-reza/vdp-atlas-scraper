@@ -195,7 +195,15 @@ module VdpAtlasScraper
           "avg_bounty" => num_or_nil(list_obj["avgBounty"]),
           "bounty_vals" => map_bounty_vals(detail_data["bountyVals"] || list_obj["bountyVals"]),
           "additional_data" => map_additional_data(detail_data["programAdditionalData"]),
-          "scope_groups" => map_scope_groups(scope_groups)
+          "scope_groups" => map_scope_groups(scope_groups),
+          # Detail payload carries these as arrays of asset/campaign ids
+          # (live: requireWhitelist ["<asset-id>"], the rest empty lists),
+          # not booleans. Logo falls back to the listing payload.
+          "require_whitelist" => id_string_array(detail_data["requireWhitelist"]),
+          "active_campaigns" => id_string_array(detail_data["activeCampaigns"]),
+          "vault_enabled" => id_string_array(detail_data["vaultEnabled"]),
+          "vpn_enabled" => id_string_array(detail_data["vpnEnabled"]),
+          "logo_url" => normalize_logo_url(presence(detail_data["programProfileImage"]) || list_obj["programProfileImage"])
         }
       end
 
@@ -315,7 +323,7 @@ module VdpAtlasScraper
             next if target.nil?
 
             asset_type = presence(raw_asset["assetType"]) || "other"
-            entry = Model.asset(target, asset_type, scope_group_id: group_id)
+            entry = Model.asset(target, asset_type, scope_group_id: group_id, **asset_metadata(raw_asset))
             if is_in_scope
               in_raw << entry
             else
@@ -325,28 +333,87 @@ module VdpAtlasScraper
         end
 
         # Explicit exclusion wins if a target appears in both in-scope and out-of-scope groups.
+        # Duplicate targets keep the entry with richer asset metadata, so a
+        # bare duplicate cannot shadow a fully populated one by ordering.
+        scope_out = dedupe_assets(out_raw)
         out_seen = {}
-        scope_out = []
-        out_raw.each do |asset|
-          next if out_seen[asset["target"]]
-
-          out_seen[asset["target"]] = true
-          scope_out << asset
-        end
-
-        in_seen = {}
-        scope_in = []
-        in_raw.each do |asset|
-          target = asset["target"]
-          next if out_seen[target] || in_seen[target]
-
-          in_seen[target] = true
-          scope_in << asset
-        end
+        scope_out.each { |asset| out_seen[asset["target"]] = true }
+        scope_in = dedupe_assets(in_raw.reject { |asset| out_seen[asset["target"]] })
 
         scope_in.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
         scope_out.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
         [scope_in, scope_out, total_refs]
+      end
+
+      def dedupe_assets(assets)
+        by_target = {}
+        assets.each do |asset|
+          existing = by_target[asset["target"]]
+          if existing.nil? || asset_metadata_score(asset) > asset_metadata_score(existing)
+            by_target[asset["target"]] = asset
+          end
+        end
+        by_target.values
+      end
+
+      def asset_metadata_score(asset)
+        asset.count { |k, v| !%w[target type].include?(k) && !v.nil? && v != [] }
+      end
+
+      # Structured per-asset metadata from get-program-assets. Keys are
+      # always emitted; fields the endpoint omits for an asset stay null
+      # (whitelist_requirements keeps the absent-vs-empty distinction).
+      def asset_metadata(raw_asset)
+        {
+          asset_name: presence(raw_asset["assetName"]),
+          labels: strict_string_array(raw_asset["labels"]),
+          status: presence(raw_asset["status"]),
+          updated_at: normalize_iso_utc(raw_asset["updatedAt"]),
+          resolved_bugs_count: int_or_nil(raw_asset["resolvedBugsCount"]),
+          resolved_bugs_percentage: num_or_nil(raw_asset["resolvedBugsPercentage"]),
+          total_submissions: int_or_nil(raw_asset["totalSubmissions"]),
+          whitelist_requirements: nullable_string_array(raw_asset["whitelistRequirements"]),
+          custom_whitelist_description: presence(raw_asset["customWhitelistDescription"])
+        }
+      end
+
+      # Id lists from the detail payload: string ids pass through, object
+      # entries keep their id, anything else is dropped.
+      def id_string_array(value)
+        return [] unless value.is_a?(Array)
+
+        value.filter_map do |entry|
+          case entry
+          when String then presence(entry)
+          when Hash then presence(entry["_id"] || entry["id"])
+          end
+        end
+      end
+
+      def strict_string_array(value)
+        return [] unless value.is_a?(Array)
+
+        value.filter_map { |entry| entry.is_a?(String) ? presence(entry) : nil }
+      end
+
+      def nullable_string_array(value)
+        return nil unless value.is_a?(Array)
+
+        strict_string_array(value)
+      end
+
+      def int_or_nil(value)
+        num = num_or_nil(value)
+        return nil if num.nil?
+
+        num == num.to_i ? num.to_i : nil
+      end
+
+      def normalize_logo_url(raw)
+        val = presence(raw)
+        return nil if val.nil? || !val.match?(%r{\Ahttps?://\S+\z}i)
+
+        val
       end
 
       def bounty_info(list_obj, detail_data, scope_groups, public_currency)

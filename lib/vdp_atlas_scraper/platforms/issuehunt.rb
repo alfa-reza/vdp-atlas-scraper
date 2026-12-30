@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require "time"
 require "uri"
 
 module VdpAtlasScraper
@@ -14,6 +15,10 @@ module VdpAtlasScraper
         "issuehunt"
       end
 
+      def self.schema_version
+        2
+      end
+
       WEB_BASE = "https://issuehunt.io"
       API_BASE = "https://api.issuehunt.io"
       LIST_API_URL = "#{API_BASE}/programs"
@@ -24,7 +29,7 @@ module VdpAtlasScraper
       SINGLE_ASSET_TOKEN_RE = %r{\A(?:https?://[^\s<>"',;]+|(?:\*\.?)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[/:][^\s<>"',;]*)?)\z}i
       URL_OR_HOST_RE = %r{https?://[^\s<>"'),;]+|(?:\*\.?)?[a-z0-9-]+(?:\.[a-z0-9-]+)+}i
 
-      attr_reader :failed_ids
+      attr_reader :failed_ids, :scopes_by_id
 
       def initialize(http: VdpAtlasScraper::HttpClient.new)
         @http = http
@@ -32,6 +37,7 @@ module VdpAtlasScraper
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
 
         items = fetch_directory_listing
         raise "issuehunt: no programs found" if items.empty?
@@ -128,8 +134,10 @@ module VdpAtlasScraper
         offers_bounties, reward_min, reward_max, reward_currency = derive_bounty_info(item)
 
         in_assets = extract_in_scope_assets(item["scopeGroups"])
-        domains = extract_domains(in_assets)
+        in_assets.sort_by! { |a| [a["target"].to_s, a["type"].to_s] }
+        domains = extract_domains(in_assets.map { |a| a["target"] })
         scope_in_count = in_assets.empty? ? nil : in_assets.length
+        # Source scopeGroups expose no structured out-of-scope distinction.
         scope_out_count = nil
 
         validate_parsed_fields!(
@@ -137,6 +145,10 @@ module VdpAtlasScraper
           offers_bounties: offers_bounties,
           submission_state: submission_state
         )
+
+        unless in_assets.empty?
+          Model.record_scope(@scopes_by_id, pid, in_assets, [], has_reward_max: !reward_max.nil?)
+        end
 
         Model.program(
           id: pid,
@@ -155,8 +167,158 @@ module VdpAtlasScraper
           scope_in_count: scope_in_count,
           scope_out_count: scope_out_count,
           submission_state: submission_state,
-          managed: false
+          managed: false,
+          platform_data: build_platform_data(item, slug)
         )
+      end
+
+      def build_platform_data(item, slug)
+        org = item["organization"].is_a?(Hash) ? item["organization"] : {}
+        native_id = presence(item["id"]) || slug
+
+        {
+          "slug" => slug,
+          "native_id" => native_id,
+          "organization_id" => presence(org["id"]),
+          "organization_name" => presence(org["name"]),
+          "organization_bounty_approved" => bool_or_nil(org["bountyApproved"]),
+          "organization_icon" => normalize_url(org["icon"]),
+          "languages" => map_languages(item["contents"]),
+          "test_forms" => map_test_forms(item["testForms"]),
+          "program_type" => item["type"].to_s.strip.downcase,
+          "visibility" => item["visibility"].to_s.strip.downcase,
+          "activated" => bool_or_nil(item["activated"]),
+          "frozen" => bool_or_nil(item["frozen"]),
+          "first_activated_at" => normalize_iso_utc(item["firstActivated"]),
+          "cvss_version" => presence(item["cvssVersion"]),
+          "reply_speed" => nonneg_int_or_nil(item["replySpeed"]),
+          "new_reports_count" => nonneg_int_or_nil(item["newReportsNb"]),
+          "credit_system" => presence(item["creditSystem"]),
+          "rewards" => map_rewards(item["rewards"]),
+          "scope_groups" => map_scope_groups(item["scopeGroups"])
+        }
+      end
+
+      def map_rewards(raw)
+        return nil unless raw.is_a?(Hash)
+
+        crit = {}
+        if raw["criticalityRewards"].is_a?(Hash)
+          raw["criticalityRewards"].each do |tier, entry|
+            next unless entry.is_a?(Hash)
+
+            crit[tier.to_s] = {
+              "from" => num_or_nil(entry["from"]),
+              "to" => num_or_nil(entry["to"])
+            }
+          end
+        end
+
+        vrts = Array(raw["vrts"]).filter_map do |entry|
+          next unless entry.is_a?(Hash)
+
+          {
+            "criticality" => presence(entry["criticality"]),
+            "from" => num_or_nil(entry["from"]),
+            "to" => num_or_nil(entry["to"])
+          }
+        end
+
+        {
+          "criticality_rewards" => crit,
+          "vrts" => vrts
+        }
+      end
+
+      def map_scope_groups(raw)
+        Array(raw).filter_map do |group|
+          next unless group.is_a?(Hash)
+
+          scopes = Array(group["scopes"]).filter_map do |sc|
+            next unless sc.is_a?(Hash)
+
+            {
+              "id" => presence(sc["id"]),
+              "criticality" => presence(sc["criticality"]),
+              "vrt_id" => presence(sc["vrtId"])
+            }
+          end
+
+          {
+            "id" => presence(group["id"]),
+            "description" => presence(group["description"]),
+            "types" => Array(group["type"]).filter_map { |t| presence(t) },
+            "identifier" => presence(group["identifier"]),
+            "scopes" => scopes
+          }
+        end
+      end
+
+      # Available content languages only; the description/guidelines prose
+      # in contents[] is not emitted. First-seen order, deduplicated.
+      def map_languages(raw)
+        Array(raw).filter_map do |c|
+          presence(c["language"]) if c.is_a?(Hash)
+        end.uniq
+      end
+
+      # Test-form metadata only; the description prose is not emitted.
+      def map_test_forms(raw)
+        Array(raw).filter_map do |t|
+          next unless t.is_a?(Hash)
+
+          {
+            "id" => presence(t["id"]),
+            "title" => presence(t["title"])
+          }
+        end
+      end
+
+      def normalize_url(raw)
+        val = presence(raw)
+        return nil if val.nil? || val.match?(/\s/)
+
+        uri = URI.parse(val)
+        return nil unless %w[http https].include?(uri.scheme&.downcase)
+        return nil if uri.host.to_s.empty?
+
+        val
+      rescue URI::InvalidURIError
+        nil
+      end
+
+      def presence(value)
+        return nil if value.nil?
+
+        s = value.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(value)
+        [true, false].include?(value) ? value : nil
+      end
+
+      def num_or_nil(value)
+        return nil unless value.is_a?(Numeric)
+        return nil if value.is_a?(Float) && !value.finite?
+
+        value.is_a?(Float) && value == value.truncate ? value.to_i : value
+      end
+
+      def nonneg_int_or_nil(value)
+        value.is_a?(Integer) && value >= 0 ? value : nil
+      end
+
+      def normalize_iso_utc(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        # Normalize JS Date strings like "Thu Jul 06 2023 08:47:16 GMT+0000 (Coordinated Universal Time)"
+        # because Ruby's Time.parse drops the offset after "GMT" and falls back to local TZ.
+        cleaned = str.sub(/\s*\([^)]*\)\s*\z/, "").sub(/\bGMT([+-]\d{2}):?(\d{2})\b/, '\1:\2')
+        Time.parse(cleaned).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
       end
 
       def derive_name(item)
@@ -251,12 +413,15 @@ module VdpAtlasScraper
           ident = group["identifier"].to_s.gsub("\u00a0", " ").strip
           next if ident.empty?
 
+          asset_type = Array(group["type"]).filter_map { |t| presence(t) }.first || "other"
+          group_id = presence(group["id"])
+
           expanded = expand_identifier_tokens(ident)
           expanded.each do |asset|
             next if seen[asset]
 
             seen[asset] = true
-            assets << asset
+            assets << Model.asset(asset, asset_type, scope_group_id: group_id)
           end
         end
         assets

@@ -16,6 +16,10 @@ module VdpAtlasScraper
         "bugbop"
       end
 
+      def self.schema_version
+        2
+      end
+
       BASE_URL = "https://bugbop.com"
       LIST_URL = "#{BASE_URL}/public-programs"
       # Bugbop's built-in sandbox/test program listed in the public directory.
@@ -27,7 +31,7 @@ module VdpAtlasScraper
 
       NON_ASSET_HEADING_RE = /\A(?:vulnerabilities(?:\s+we(?:'|’)?re\s+interested\s+in|\s+out[- ]?of[- ]?scope)?|priority\s+findings|ineligible\s+findings|excluded\s+findings|out[- ]?of[- ]?scope\s+activities(?:\s+and\s+findings)?|known\s+issues|trust\s+model|rewards?|submission\s+guidelines|rate\s+limits?(?:\s*(?:&|and)\s*testing\s+constraints?)?|testing\s+rules|our\s+commitment|disclosure(?:\s+policy)?|legal\s+safe\s+harbou?r|safe\s+harbou?r|reporting(?:\s+and\s+response|\s+a\s+vulnerability|\s+guidelines)?|before\s+you\s+(?:start|test)|test\s+accounts|platform\s+overview|award\s+eligibility|research\s+guidelines|discretion|additional\s+permissions|agent\s+skills|policy\s+updates|welcome|exclusions)\z/i
 
-      ASSET_IN_HEADING_RE = /\A(?:in[- ]?scope(?:\s+assets?)?|testing\s+scope)\b/i
+      ASSET_IN_HEADING_RE = /\A(?:in[- ]?scope(?:\s+assets?)?|testing\s+scope|where\s+to\s+test)\b/i
       ASSET_OUT_HEADING_RE = /\A(?:out[- ]?of[- ]?scope\s+assets?|out\s+of\s+scope|excluded\s+systems(?:\s+and\s+code)?)\z/i
       MIXED_OUT_HEADING_RE = /\Aout[- ]?of[- ]?scope\b/i
 
@@ -37,15 +41,18 @@ module VdpAtlasScraper
       MIXED_ASSET_HOST_RE = %r{(?:https?://[^\s<>"')]+|(?:\*\.)?[a-z0-9-]+\.[a-z]{2,}(?:\.[a-z]{2,})*)}i
       SUBDOMAIN_EXCLUSION_RE = /\A(?:non[- ]critical\s+)?subdomains?\.?\z/i
       URL_OR_HOST_RE = %r{https?://[^\s<>"')]+|(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+}i
+      BOUNTIES_PAID_RE = /\A(\d[\d,]*)(?:\s*\(\s*avg:\s*\$([\d,]+(?:\.\d+)?)\s*\))?\z/i
 
-      attr_reader :failed_ids
+      attr_reader :failed_ids, :scopes_by_id
 
       def initialize(http: VdpAtlasScraper::HttpClient.new)
         @http = http
+        @scopes_by_id = {}
       end
 
       def scrape(limit: 0)
         @failed_ids = []
+        @scopes_by_id = {}
         list_html, status = fetch(LIST_URL)
         raise "bugbop: HTTP #{status} from #{LIST_URL}" unless status == 200
 
@@ -114,20 +121,25 @@ module VdpAtlasScraper
       end
 
       def parse_detail(card, url, html)
+        @scopes_by_id ||= {}
         html = html.to_s.dup.force_encoding("UTF-8").scrub
         name = extract_detail_name(html) || card[:name]
         raise ParseError, "missing program name" if name.nil? || name.empty?
 
         website = extract_detail_website(html) || card[:website]
-        submission_state = derive_submission_state(html)
-        offers_bounties, reward_min, reward_max, reward_currency = derive_bounty_info(html)
+        access_label, submission_cta, submission_state = derive_submission_state(html)
+        bounty_label, bounty_status, offers_bounties, reward_min, reward_max, reward_currency = derive_bounty_info(html)
+        bounties_paid = parse_bounties_paid(html)
 
         desc_html = extract_lexxy_content(html)
         raise ParseError, "missing program description block" if desc_html.nil? || desc_html.strip.empty?
 
         scope = parse_scope(desc_html)
-        scope_in_count = scope[:has_in_section] && !scope[:in_items].empty? ? scope[:in_items].length : nil
-        scope_out_count = scope[:has_out_section] && !scope[:out_items].empty? ? scope[:out_items].length : nil
+        in_assets = build_scope_assets(scope[:in_items])
+        out_assets = build_scope_assets(scope[:out_items])
+
+        scope_in_count = scope[:has_in_section] && !in_assets.empty? ? in_assets.length : nil
+        scope_out_count = scope[:has_out_section] && !out_assets.empty? ? out_assets.length : nil
 
         domains = extract_scope_domains(scope[:in_items] + scope[:in_domain_hints])
 
@@ -141,9 +153,34 @@ module VdpAtlasScraper
           scope_out_count: scope_out_count
         )
 
+        pid = program_id(card[:uuid])
+        if !scope_in_count.nil? || !scope_out_count.nil?
+          Model.record_scope(
+            @scopes_by_id,
+            pid,
+            scope_in_count.nil? ? [] : in_assets,
+            scope_out_count.nil? ? [] : out_assets,
+            has_reward_max: !reward_max.nil?
+          )
+        end
+
+        platform_data = {
+          "native_id" => card[:uuid].downcase,
+          "access_label" => access_label,
+          "submission_cta" => submission_cta,
+          "bounty_label" => bounty_label,
+          "bounty_status" => bounty_status,
+          "bounties_paid_label" => bounties_paid[:label],
+          "bounties_paid_count" => bounties_paid[:count],
+          "bounties_paid_avg" => bounties_paid[:avg],
+          "bounties_paid_currency" => bounties_paid[:currency]
+        }
+
+        # Legal Safe Harbor is rendered only as a prose heading inside lexxy-content,
+        # not as a structured badge or field, so safe_harbor stays "unknown".
         Model.program(
           preserve_nil: true,
-          id: program_id(card[:uuid]),
+          id: pid,
           platform: self.class.platform_name,
           name: name,
           program_url: url,
@@ -159,7 +196,8 @@ module VdpAtlasScraper
           scope_in_count: scope_in_count,
           scope_out_count: scope_out_count,
           submission_state: submission_state,
-          managed: false
+          managed: false,
+          platform_data: platform_data
         )
       end
 
@@ -180,13 +218,22 @@ module VdpAtlasScraper
       end
 
       def extract_detail_name(html)
-        m = html.match(%r{<p class="text-xl font-bold text-gray-900[^"]*">(.*?)</p>}m)
-        return clean_text(m[1]) if m
+        # The program name is the page header <h1>; the <title> appends a
+        # " Bug Bounty | Bugbop" style suffix. Prefer the styled header
+        # <h1> so an <h1> inside the program description cannot win, then
+        # the legacy styled <p>, then the first <h1> on the page.
+        m = html.match(%r{<h1 class="[^"]*text-xl font-bold text-gray-900[^"]*">(.*?)</h1>}m) ||
+            html.match(%r{<p class="text-xl font-bold text-gray-900[^"]*">(.*?)</p>}m) ||
+            html.match(%r{<h1[^>]*>(.*?)</h1>}m)
+        if m
+          txt = clean_text(m[1])
+          return txt unless txt.empty?
+        end
 
         title_m = html.match(%r{<title>(.*?)</title>}m)
         return nil unless title_m
 
-        txt = clean_text(title_m[1])
+        txt = clean_text(title_m[1]).sub(/\s*\|\s*Bugbop\z/i, "").strip
         txt.empty? ? nil : txt
       end
 
@@ -206,29 +253,38 @@ module VdpAtlasScraper
       # "Bounty: Paused" pauses payouts, while "Report Bug" / "Request Access"
       # remains active for vulnerability submissions.
       def derive_submission_state(html)
-        access = extract_stat_text(html, "Access")&.downcase
+        access_raw = extract_stat_text(html, "Access")
+        access = access_raw&.downcase
         raise ParseError, "missing Access stat" if access.nil? || access.empty?
 
         has_report_cta = html.match?(%r{>Report Bug</a>}i)
         has_request_cta = html.match?(%r{>Request Access</a>}i)
+        cta = has_report_cta ? "report_bug" : (has_request_cta ? "request_access" : nil)
 
-        case access
-        when "public"
-          return "open" if has_report_cta
-          return "invite_only" if has_request_cta
+        state = case access
+                when "public"
+                  if has_report_cta
+                    "open"
+                  elsif has_request_cta
+                    "invite_only"
+                  else
+                    raise ParseError, "public program missing submission CTA"
+                  end
+                when "restricted"
+                  if has_request_cta || has_report_cta
+                    "invite_only"
+                  else
+                    raise ParseError, "restricted program missing access CTA"
+                  end
+                when "paused"
+                  "paused"
+                when "closed"
+                  "closed"
+                else
+                  raise ParseError, "unrecognized Access value #{access.inspect}"
+                end
 
-          raise ParseError, "public program missing submission CTA"
-        when "restricted"
-          return "invite_only" if has_request_cta || has_report_cta
-
-          raise ParseError, "restricted program missing access CTA"
-        when "paused"
-          "paused"
-        when "closed"
-          "closed"
-        else
-          raise ParseError, "unrecognized Access value #{access.inspect}"
-        end
+        [access_raw, cta, state]
       end
 
       def derive_bounty_info(html)
@@ -237,21 +293,54 @@ module VdpAtlasScraper
 
         case bounty
         when /\Apaused\z/i
-          # Bounty payouts are temporarily paused; do not invent ranges or treat
-          # it as currently offering cash bounties.
-          [false, nil, nil, nil]
-        when /\A(?:none|swag(?:\s+or\s+store\s+credit)?)\z/i
-          [false, nil, nil, nil]
+          [bounty, "paused", false, nil, nil, nil]
+        when /\Anone\z/i
+          [bounty, "none", false, nil, nil, nil]
+        when /\Aswag(?:\s+or\s+store\s+credit)?\z/i
+          [bounty, "swag_or_store_credit", false, nil, nil, nil]
         when /\A\$([\d,]+(?:\.\d+)?)\s*-\s*\$([\d,]+(?:\.\d+)?)\z/
           r_min = parse_number(Regexp.last_match(1))
           r_max = parse_number(Regexp.last_match(2))
-          [true, r_min, r_max, "USD"]
+          [bounty, "cash", true, r_min, r_max, "USD"]
         when /\A\$([\d,]+(?:\.\d+)?)\+?\z/
           r_max = parse_number(Regexp.last_match(1))
-          [true, nil, r_max, "USD"]
+          [bounty, "cash", true, nil, r_max, "USD"]
         else
           raise ParseError, "unrecognized Bounty value #{bounty.inspect}"
         end
+      end
+
+      def parse_bounties_paid(html)
+        raw = extract_stat_text(html, "Bounties Paid")
+        return { label: nil, count: nil, avg: nil, currency: nil } if raw.nil? || raw.empty?
+        return { label: raw, count: nil, avg: nil, currency: nil } if raw.match?(/\Anone\z/i)
+
+        if (m = BOUNTIES_PAID_RE.match(raw))
+          count = m[1].delete(",").to_i
+          avg = m[2] ? parse_number(m[2]) : nil
+          curr = avg ? "USD" : nil
+          return { label: raw, count: count, avg: avg, currency: curr }
+        end
+
+        { label: raw, count: nil, avg: nil, currency: nil }
+      end
+
+      def build_scope_assets(items)
+        assets = []
+        items.each do |raw|
+          target = raw.to_s.strip
+          next if target.empty?
+
+          type = if target.match?(%r{play\.google\.com|apps\.apple\.com}i)
+                   "mobile"
+                 elsif target.match?(URL_OR_HOST_RE)
+                   "web"
+                 else
+                   "other"
+                 end
+          assets << Model.asset(target, type)
+        end
+        assets
       end
 
       def parse_number(str)
@@ -269,9 +358,7 @@ module VdpAtlasScraper
         content_start = scanner.pos
 
         while depth.positive? && !scanner.eos?
-          unless scanner.scan_until(%r{<(/?)div\b[^>]*>}i)
-            return nil
-          end
+          return nil unless scanner.scan_until(%r{<(/?)div\b[^>]*>}i)
 
           if scanner[1] == "/"
             depth -= 1

@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "json"
+require "time"
+require "uri"
 
 module VdpAtlasScraper
   module Platforms
@@ -32,7 +34,7 @@ module VdpAtlasScraper
       end
 
       def self.schema_version
-        2
+        3
       end
 
       attr_reader :failed_ids, :scopes_by_id
@@ -77,7 +79,7 @@ module VdpAtlasScraper
 
               pid = Model.slugify("bc-#{slug}")
               program = begin
-                fetch_program(brief_url, today, category: category)
+                fetch_program(brief_url, today, category: category, catalog_entry: eng)
               rescue StandardError => e
                 @failed_ids << pid
                 warn "bugcrowd: skipping #{brief_url}: #{e.class}: #{e.message}"
@@ -131,21 +133,25 @@ module VdpAtlasScraper
           scope_in_count: nil,
           scope_out_count: nil,
           submission_state: nil,
-          managed: true,
-          platform_data: {
-            "slug" => slug,
-            "brief_url" => brief_url,
-            "category" => category,
-            "catalog_fallback" => true,
-            "reward_ranges" => []
-          }
+          managed: managed_from_service_level(eng["serviceLevel"]),
+          platform_data: build_platform_data(
+            slug: slug,
+            brief_url: brief_url,
+            category: category,
+            catalog_fallback: true,
+            catalog_entry: eng,
+            brief_obj: {},
+            eng_obj: {},
+            eng_config: {},
+            reward_ranges: []
+          )
         )
       end
 
       # Fetches one engagement page and its brief document and maps it onto
       # the normalized schema. Returns nil when either request answered
       # 403, or when the engagement renders without a brief document.
-      def fetch_program(brief_url, today, category: nil)
+      def fetch_program(brief_url, today, category: nil, catalog_entry: {})
         program_url =
           if brief_url.start_with?("/")
             "https://bugcrowd.com#{brief_url}"
@@ -176,6 +182,8 @@ module VdpAtlasScraper
         data = brief["data"] || {}
         brief_obj = data["brief"] || {}
         eng_obj = data["engagement"] || {}
+        eng_config = data["engagementConfiguration"] || {}
+        cat_entry = catalog_entry.is_a?(Hash) ? catalog_entry : {}
         safe_harbor = safe_harbor_of(brief_obj["safeHarborStatus"])
         submission_state = submission_state_of(eng_obj["state"])
 
@@ -211,14 +219,25 @@ module VdpAtlasScraper
             end
           end
           (group["targets"] || []).each do |t|
-            target = t["uri"].to_s.strip
-            target = t["name"].to_s.strip if target.empty?
-            target = t["ipAddress"].to_s.strip if target.empty?
-            next if target.empty?
+            uri_val = presence(t["uri"])
+            name_val = presence(t["name"])
+            ip_val = presence(t["ipAddress"])
+            target = uri_val || name_val || ip_val
+            next if target.nil?
 
             cat = t["category"].to_s.strip.downcase
             cat = "other" if cat.empty?
-            asset = Model.asset(target, cat, group_index: gidx)
+            tags = extract_target_tags(t["tags"])
+            asset = Model.asset(
+              target,
+              cat,
+              group_index: gidx,
+              id: presence(t["id"]),
+              uri: uri_val,
+              name: name_val,
+              ip_address: ip_val,
+              tags: tags
+            )
             if in_scope
               scope_in << asset
               domains << target
@@ -251,15 +270,129 @@ module VdpAtlasScraper
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
           submission_state: submission_state,
-          managed: true,
-          platform_data: {
-            "slug" => slug,
-            "brief_url" => brief_url,
-            "category" => category,
-            "catalog_fallback" => false,
-            "reward_ranges" => reward_ranges
-          }
+          managed: managed_from_service_level(cat_entry["serviceLevel"]),
+          platform_data: build_platform_data(
+            slug: slug,
+            brief_url: brief_url,
+            category: category,
+            catalog_fallback: false,
+            catalog_entry: cat_entry,
+            brief_obj: brief_obj,
+            eng_obj: eng_obj,
+            eng_config: eng_config,
+            reward_ranges: reward_ranges
+          )
         )
+      end
+
+      def build_platform_data(
+        slug:, brief_url:, category:, catalog_fallback:,
+        catalog_entry:, brief_obj:, eng_obj:, eng_config:, reward_ranges:
+      )
+        cat = catalog_entry.is_a?(Hash) ? catalog_entry : {}
+        b = brief_obj.is_a?(Hash) ? brief_obj : {}
+        e = eng_obj.is_a?(Hash) ? eng_obj : {}
+        cfg = eng_config.is_a?(Hash) ? eng_config : {}
+        pet = cat["productEngagementType"].is_a?(Hash) ? cat["productEngagementType"] : {}
+        sh = b["safeHarborStatus"].is_a?(Hash) ? b["safeHarborStatus"] : {}
+        rsum = build_reward_summary(cat["rewardSummary"])
+
+        {
+          "slug" => slug,
+          "brief_url" => brief_url,
+          "category" => category,
+          "catalog_fallback" => catalog_fallback,
+          "brief_id" => presence(b["id"]),
+          "engagement_id" => presence(e["id"]),
+          "bounty_id" => presence(e["bountyId"]),
+          "engagement_code" => presence(e["code"]),
+          "starts_at" => normalize_iso_utc(e["startsAt"]),
+          "ends_at" => normalize_iso_utc(e["endsAt"] || cat["endsAt"]),
+          "collaboration_enabled" => bool_or_nil(b["collaborationEnabled"]),
+          "safe_harbor_label" => presence(sh["label"]),
+          "industry_name" => presence(cat["industryName"]),
+          "industry_tag_id" => presence(b["industryTagId"]),
+          "is_demo" => bool_or_nil(cat["isDemo"]),
+          "scope_rank" => nonneg_int_or_nil(cat["scopeRank"]),
+          "service_level" => presence(cat["serviceLevel"]),
+          "engagement_type_label" => presence(pet["label"]),
+          "engagement_type_icon" => presence(pet["iconVariant"]),
+          "access_status" => presence(cat["accessStatus"]),
+          "logo_url" => normalize_http_url(cat["logoUrl"]),
+          "participation" => presence(cfg["participation"]),
+          "crowd_selection_strategy" => presence(cfg["crowdSelectionStrategy"]),
+          "reward_summary" => rsum,
+          "reward_ranges" => reward_ranges
+        }
+      end
+
+      def build_reward_summary(raw)
+        return nil unless raw.is_a?(Hash)
+
+        {
+          "summary" => presence(raw["summary"]),
+          "min_reward" => presence(raw["minReward"]),
+          "max_reward" => presence(raw["maxReward"]),
+          "hint" => presence(raw["hint"]),
+          "compensation_summary" => presence(raw["compensationSummary"])
+        }
+      end
+
+      def extract_target_tags(raw)
+        return [] unless raw.is_a?(Array)
+
+        raw.filter_map do |tag|
+          if tag.is_a?(Hash)
+            presence(tag["name"])
+          elsif tag.is_a?(String)
+            presence(tag)
+          end
+        end.uniq.sort
+      end
+
+      def managed_from_service_level(service_level)
+        sl = presence(service_level)
+        return true if sl.nil?
+
+        !sl.casecmp?("Self-managed")
+      end
+
+      def presence(val)
+        s = val.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(val)
+        [true, false].include?(val) ? val : nil
+      end
+
+      def nonneg_int_or_nil(val)
+        return nil unless val.is_a?(Numeric)
+        return nil if val.is_a?(Float) && !val.finite?
+
+        n = val.to_i
+        n.negative? ? nil : n
+      end
+
+      def normalize_http_url(raw)
+        val = presence(raw)
+        return nil if val.nil? || val.match?(/\s/)
+
+        uri = URI.parse(val)
+        return nil unless %w[http https].include?(uri.scheme&.downcase) && !uri.host.to_s.empty?
+
+        val
+      rescue URI::InvalidURIError
+        nil
+      end
+
+      def normalize_iso_utc(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
       end
 
       # Extracts engagementBriefApi.getBriefVersionDocument from the

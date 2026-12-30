@@ -17,7 +17,9 @@ module VdpAtlasScraper
             nodes {
               handle, id, name, url, website,
               external_program {
-                id, _id, handle, name, disclosure_url, disclosure_email, policy_url
+                id, _id, handle, name, disclosure_url, disclosure_email,
+                policy_url, offers_rewards, thanks_url,
+                profile_picture(size: medium)
               }
             }
           }
@@ -29,7 +31,7 @@ module VdpAtlasScraper
       end
 
       def self.schema_version
-        2
+        3
       end
 
       def scrape(limit: 0)
@@ -84,6 +86,10 @@ module VdpAtlasScraper
         s.empty? ? nil : s
       end
 
+      def bool_or_nil(val)
+        [true, false].include?(val) ? val : nil
+      end
+
       def build_program(team, ep, pid)
         handle = (ep["handle"] || team["handle"]).to_s.strip
         name = ep["name"].to_s.strip
@@ -110,7 +116,7 @@ module VdpAtlasScraper
 
         # Minimal external directory reference record: omits the 9 hosted-only
         # fields that are always null or constant and preserves native HackerOne
-        # identifiers in platform_data.
+        # identifiers plus verified non-prose ExternalProgram metadata.
         Model.external_program(
           id: pid,
           platform: self.class.platform_name,
@@ -129,7 +135,10 @@ module VdpAtlasScraper
             "team_name" => presence(team["name"]),
             "external_program_id" => ep_id,
             "external_program_handle" => presence(ep["handle"]),
-            "external_program_name" => presence(ep["name"])
+            "external_program_name" => presence(ep["name"]),
+            "offers_rewards" => bool_or_nil(ep["offers_rewards"]),
+            "thanks_url" => normalize_http_url(ep["thanks_url"]),
+            "logo_url" => normalize_http_url(ep["profile_picture"])
           }
         )
       end

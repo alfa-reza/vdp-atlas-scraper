@@ -18,7 +18,7 @@ module VdpAtlasScraper
       end
 
       def self.schema_version
-        2
+        3
       end
 
       ALGOLIA_URL = "https://aazuksyar4-dsn.algolia.net/1/indexes/*/queries"
@@ -241,12 +241,9 @@ module VdpAtlasScraper
       def company_handle_from_link(detail)
         return "" if detail.empty?
 
-        # Covers direct program URLs and unencoded dashboard redirects, including
-        # raw spaces or non-ASCII characters in the company segment.
         company = company_handle_from_program_path(detail)
         return company unless company.empty?
 
-        # Covers dashboard redirects whose target is percent-encoded.
         query = detail.split("?", 2)[1].to_s
         query.split("&").each do |pair|
           key, value = pair.split("=", 2)
@@ -286,10 +283,7 @@ module VdpAtlasScraper
 
             id = h["programId"].to_s
             unless id.empty?
-              @legacy_algolia_metadata[id] = {
-                tac: [true, false].include?(h["tacRequired"]) ? h["tacRequired"] : nil,
-                tfa: [true, false].include?(h["twoFactorRequired"]) ? h["twoFactorRequired"] : nil
-              }
+              @legacy_algolia_metadata[id] = extract_algolia_metadata(h)
             end
             next unless h["tacRequired"] || h["twoFactorRequired"]
 
@@ -300,6 +294,31 @@ module VdpAtlasScraper
           warn "intigriti: legacy eligibility metadata unavailable (#{e.class}: #{e.message}); continuing with API programs"
           {}
         end
+      end
+
+      def extract_algolia_metadata(h)
+        {
+          tac: bool_or_nil(h["tacRequired"]),
+          tfa: bool_or_nil(h["twoFactorRequired"]),
+          company_name: presence(h["companyName"]),
+          company_sustainable: bool_or_nil(h["companySustainable"]),
+          industry: presence(h["industry"]),
+          industry_name: presence(h["industryName"]),
+          program_type: presence(h["programType"]),
+          created_at: normalize_iso_utc(h["createdAt"]),
+          last_submission_at: normalize_iso_utc(h["lastSubmissionAt"]),
+          last_updated_at: normalize_iso_utc(h["lastUpdatedAt"])
+        }
+      end
+
+      def fetch_public_scope_best_effort(company_handle, handle)
+        company_esc = path_escape(company_handle.to_s.strip)
+        handle_esc = path_escape(handle.to_s.strip)
+        scope_url = "https://app.intigriti.com/api/core/public/programs/#{company_esc}/#{handle_esc}"
+        sp = @http.get_json(scope_url)
+        sp.is_a?(Hash) ? sp : nil
+      rescue StandardError
+        nil
       end
 
       def build_api_program(h, company_handle, headers)
@@ -320,10 +339,12 @@ module VdpAtlasScraper
         end
         raise "intigriti: researcher API program #{h['handle']} invalid payload" unless detail.is_a?(Hash)
 
-        map_api_program(h, detail, company_handle)
+        public_sp = fetch_public_scope_best_effort(company_handle, h["handle"])
+        map_api_program(h, detail, company_handle, public_sp: public_sp)
       end
 
       def legacy_fallback_for_api_program(h, company_handle)
+        algolia_meta = (@legacy_algolia_metadata || {})[h["id"].to_s] || {}
         hit = {
           "programId" => h["id"],
           "companyHandle" => company_handle,
@@ -332,7 +353,17 @@ module VdpAtlasScraper
           "status" => enum_id(h["status"]),
           "confidentialityLevel" => enum_id(h["confidentialityLevel"]),
           "minBounty" => h["minBounty"] || {},
-          "maxBounty" => h["maxBounty"] || {}
+          "maxBounty" => h["maxBounty"] || {},
+          "companyName" => algolia_meta[:company_name],
+          "companySustainable" => algolia_meta[:company_sustainable],
+          "industry" => algolia_meta[:industry],
+          "industryName" => algolia_meta[:industry_name],
+          "programType" => algolia_meta[:program_type],
+          "createdAt" => algolia_meta[:created_at],
+          "lastSubmissionAt" => algolia_meta[:last_submission_at],
+          "lastUpdatedAt" => algolia_meta[:last_updated_at],
+          "tacRequired" => algolia_meta[:tac],
+          "twoFactorRequired" => algolia_meta[:tfa]
         }
         build_program(@http, hit)
       rescue StandardError => e
@@ -340,9 +371,11 @@ module VdpAtlasScraper
         nil
       end
 
-      def map_api_program(h, detail, company_handle)
+      def map_api_program(h, detail, company_handle, public_sp: nil)
         company = company_handle.to_s.strip
         handle = h["handle"].to_s.strip
+        sp = public_sp.is_a?(Hash) ? public_sp : {}
+        asset_meta_by_id = index_assets_metadata(sp)
 
         domains_version = detail["domains"]
         content = if domains_version.is_a?(Hash)
@@ -364,7 +397,21 @@ module VdpAtlasScraper
 
           tname = api_domain_type_name(d["type"])
           tier = api_tier_name(d["tier"])
-          asset = Model.asset(d["endpoint"].to_s, tname, bounty_tier: tier)
+          asset_id = presence(d["id"])
+          company_asset_id = presence(d["companyAssetId"])
+          pub_meta = asset_meta_by_id[company_asset_id] || asset_meta_by_id[asset_id] || {}
+          skills = extract_required_skills(d["requiredSkills"])
+          skills = pub_meta[:required_skills] if skills.empty? && pub_meta[:required_skills]
+
+          asset = Model.asset(
+            d["endpoint"].to_s,
+            tname,
+            bounty_tier: tier,
+            id: asset_id,
+            company_asset_id: company_asset_id,
+            required_skills: skills,
+            source: pub_meta[:source]
+          )
           if out_of_scope_tier?(d["tier"])
             scope_out << asset
           else
@@ -402,8 +449,10 @@ module VdpAtlasScraper
         scope_updated_at = domains_version.is_a?(Hash) ? normalize_iso_utc(domains_version["createdAt"]) : nil
 
         algolia_meta = (@legacy_algolia_metadata || {})[native_id] || {}
-        tac_req = algolia_meta[:tac]
-        tfa_req = algolia_meta[:tfa]
+        safe_harbor = safe_harbor_from_detail(detail)
+        safe_harbor = safe_harbor_from_public_scope(sp) if safe_harbor == "unknown" && !detail["rulesOfEngagement"].is_a?(Hash)
+        testing_reqs = testing_requirements_from_roe_content(detail.dig("rulesOfEngagement", "content"))
+        testing_reqs ||= testing_requirements_from_public_scope(sp)
 
         Model.program(
           id: "ig-#{company.downcase}-#{handle.downcase}",
@@ -418,21 +467,39 @@ module VdpAtlasScraper
           reward_min: reward_min,
           reward_max: reward_max,
           reward_currency: reward_cur,
-          safe_harbor: safe_harbor_from_detail(detail),
+          safe_harbor: safe_harbor,
           submission_state: "open",
           managed: false,
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
           platform_data: {
             "company_handle" => company,
+            "company_name" => algolia_meta[:company_name] || presence(sp["companyName"]),
+            "company_sustainable" => algolia_meta[:company_sustainable],
             "handle" => handle,
             "native_id" => native_id,
             "status" => status_name,
             "confidentiality_level" => conf_name,
-            "tac_required" => tac_req,
-            "two_factor_required" => tfa_req,
+            "tac_required" => algolia_meta[:tac],
+            "two_factor_required" => algolia_meta[:tfa],
+            "industry" => algolia_meta[:industry] || presence(sp["industry"]),
+            "industry_name" => algolia_meta[:industry_name],
+            "program_type" => algolia_meta[:program_type],
             "min_bounty_currency" => min_cur,
-            "scope_updated_at" => scope_updated_at
+            "created_at" => algolia_meta[:created_at],
+            "last_submission_at" => algolia_meta[:last_submission_at],
+            "last_updated_at" => algolia_meta[:last_updated_at],
+            "scope_updated_at" => scope_updated_at,
+            "allow_collaboration" => bool_or_nil(sp["allowCollaboration"]),
+            "skip_triage" => bool_or_nil(sp["skipTriage"]),
+            "award_rep" => bool_or_nil(sp["awardRep"]),
+            "has_updates" => bool_or_nil(sp["hasUpdates"]),
+            "average_payout" => money_from_hash(sp["averagePayout"]),
+            "total_payout" => money_from_hash(sp["totalPayout"]),
+            "accepted_submission_count" => nonneg_int_or_nil(sp["acceptedSubmissionCount"]),
+            "submission_count" => nonneg_int_or_nil(sp["submissionCount"]),
+            "testing_requirements" => testing_reqs,
+            "bounty_tables" => bounty_tables_from_public_scope(sp)
           }
         )
       end
@@ -486,6 +553,10 @@ module VdpAtlasScraper
       def safe_harbor_from_detail(detail)
         roe = detail["rulesOfEngagement"]
         content = roe.is_a?(Hash) ? roe["content"] : nil
+        safe_harbor_from_roe_content(content)
+      end
+
+      def safe_harbor_from_roe_content(content)
         return "unknown" unless content.is_a?(Hash)
 
         flag = if content.key?("safeHarbour")
@@ -494,6 +565,119 @@ module VdpAtlasScraper
                  content["safeHarbor"]
                end
         flag == true ? "stated" : "unknown"
+      end
+
+      def latest_roe_content(sp)
+        roes = sp["rulesOfEngagements"]
+        return nil unless roes.is_a?(Array) && !roes.empty?
+
+        latest = roes.select { |e| e.is_a?(Hash) }.max_by { |e| e["createdAt"].to_i }
+        return nil unless latest
+
+        inner = latest.dig("content", "content")
+        inner.is_a?(Hash) ? inner : nil
+      end
+
+      def safe_harbor_from_public_scope(sp)
+        safe_harbor_from_roe_content(latest_roe_content(sp))
+      end
+
+      def testing_requirements_from_roe_content(content)
+        return nil unless content.is_a?(Hash)
+
+        tr = content["testingRequirements"]
+        return nil unless tr.is_a?(Hash)
+
+        {
+          "automated_tooling" => nonneg_int_or_nil(tr["automatedTooling"]),
+          "intigriti_me" => bool_or_nil(tr["intigritiMe"]),
+          "request_header" => presence(tr["requestHeader"]),
+          "user_agent" => presence(tr["userAgent"])
+        }
+      end
+
+      def testing_requirements_from_public_scope(sp)
+        testing_requirements_from_roe_content(latest_roe_content(sp))
+      end
+
+      def bounty_tables_from_public_scope(sp)
+        bts = sp["bountyTables"]
+        return [] unless bts.is_a?(Array) && !bts.empty?
+
+        latest = bts.select { |e| e.is_a?(Hash) }.max_by { |e| e["createdAt"].to_i }
+        return [] unless latest
+
+        content = latest["content"]
+        return [] unless content.is_a?(Hash)
+
+        table_currency = presence(content["currency"])
+        rows = content["bountyRows"]
+        return [] unless rows.is_a?(Array)
+
+        rows.filter_map do |row|
+          next unless row.is_a?(Hash)
+
+          tid = row["bountyTierId"].is_a?(Numeric) ? row["bountyTierId"].to_i : nil
+          tname = tid ? tier_name_of(tid) : ""
+          raw_ranges = row["bountyRanges"].is_a?(Array) ? row["bountyRanges"] : []
+          ranges = raw_ranges.filter_map do |rg|
+            next unless rg.is_a?(Hash)
+
+            min_b = rg["minBounty"].is_a?(Hash) ? rg["minBounty"] : {}
+            max_b = rg["maxBounty"].is_a?(Hash) ? rg["maxBounty"] : {}
+            {
+              "min_score" => num_or_nil(rg["minScore"]),
+              "max_score" => num_or_nil(rg["maxScore"]),
+              "min_bounty" => num_or_nil(min_b["value"]),
+              "max_bounty" => num_or_nil(max_b["value"]),
+              "currency" => presence(max_b["currency"] || min_b["currency"] || table_currency)
+            }
+          end
+          {
+            "bounty_tier_id" => tid,
+            "bounty_tier" => tname.empty? ? nil : tname,
+            "currency" => table_currency,
+            "ranges" => ranges
+          }
+        end
+      end
+
+      def index_assets_metadata(sp)
+        raw = sp["assetsMetadata"]
+        return {} unless raw.is_a?(Array)
+
+        raw.each_with_object({}) do |entry, out|
+          next unless entry.is_a?(Hash)
+
+          aid = presence(entry["assetId"])
+          next if aid.nil?
+
+          out[aid] = {
+            required_skills: extract_required_skills(entry["requiredSkills"]),
+            source: normalize_http_url(entry["source"])
+          }
+        end
+      end
+
+      def extract_required_skills(raw)
+        return [] unless raw.is_a?(Array)
+
+        raw.filter_map do |skill|
+          if skill.is_a?(Hash)
+            presence(skill["name"] || skill["id"])
+          elsif skill.is_a?(String)
+            presence(skill)
+          end
+        end.uniq.sort
+      end
+
+      def money_from_hash(raw)
+        return nil unless raw.is_a?(Hash)
+
+        {
+          "value" => num_or_nil(raw["value"]),
+          "currency" => presence(raw["currency"])
+        }
       end
 
       def fetch_algolia_programs(http)
@@ -540,6 +724,7 @@ module VdpAtlasScraper
       end
 
       def map_program(h, sp)
+        sp = {} unless sp.is_a?(Hash)
         collection = sp["assetsCollection"] || []
         latest = nil
         collection.each do |e|
@@ -551,6 +736,7 @@ module VdpAtlasScraper
         end
         latest ||= {}
 
+        asset_meta_by_id = index_assets_metadata(sp)
         scope_in = []
         scope_out = []
         domains = []
@@ -562,7 +748,7 @@ module VdpAtlasScraper
           if assets && !assets.empty?
             assets.each do |a|
               tier = tier_name_of(a["bountyTierId"].to_i)
-              aa = map_asset(a, bounty_tier: tier.empty? ? nil : tier)
+              aa = map_asset(a, bounty_tier: tier.empty? ? nil : tier, asset_meta_by_id: asset_meta_by_id)
               next unless aa
 
               if tier == "Out of scope"
@@ -575,7 +761,7 @@ module VdpAtlasScraper
             end
           else
             tier = tier_name_of(ag["bountyTierId"].to_i)
-            aa = map_single_asset(ag, bounty_tier: tier.empty? ? nil : tier)
+            aa = map_single_asset(ag, bounty_tier: tier.empty? ? nil : tier, asset_meta_by_id: asset_meta_by_id)
             next unless aa
 
             if tier == "Out of scope"
@@ -615,8 +801,8 @@ module VdpAtlasScraper
         status_name = nil if status_name == "_"
         conf_name = conf_name_of(h["confidentialityLevel"])
         conf_name = nil if conf_name == "_"
-        tac_req = [true, false].include?(h["tacRequired"]) ? h["tacRequired"] : nil
-        tfa_req = [true, false].include?(h["twoFactorRequired"]) ? h["twoFactorRequired"] : nil
+        tac_req = bool_or_nil(h["tacRequired"])
+        tfa_req = bool_or_nil(h["twoFactorRequired"])
         min_cur = min_bounty.is_a?(Hash) ? min_bounty["currency"].to_s.strip : ""
         min_cur = nil if min_cur.empty?
         scope_updated_at = normalize_iso_utc(latest["createdAt"])
@@ -634,21 +820,39 @@ module VdpAtlasScraper
           reward_min: reward_min,
           reward_max: reward_max,
           reward_currency: reward_cur,
-          safe_harbor: "unknown",
+          safe_harbor: safe_harbor_from_public_scope(sp),
           submission_state: "open",
           managed: false,
           scope_in_count: scope_in.length,
           scope_out_count: scope_out.length,
           platform_data: {
             "company_handle" => company_handle,
+            "company_name" => presence(h["companyName"] || sp["companyName"]),
+            "company_sustainable" => bool_or_nil(h["companySustainable"]),
             "handle" => handle,
             "native_id" => native_id,
             "status" => status_name,
             "confidentiality_level" => conf_name,
             "tac_required" => tac_req,
             "two_factor_required" => tfa_req,
+            "industry" => presence(h["industry"] || sp["industry"]),
+            "industry_name" => presence(h["industryName"]),
+            "program_type" => presence(h["programType"]),
             "min_bounty_currency" => min_cur,
-            "scope_updated_at" => scope_updated_at
+            "created_at" => normalize_iso_utc(h["createdAt"]),
+            "last_submission_at" => normalize_iso_utc(h["lastSubmissionAt"]),
+            "last_updated_at" => normalize_iso_utc(h["lastUpdatedAt"]),
+            "scope_updated_at" => scope_updated_at,
+            "allow_collaboration" => bool_or_nil(sp["allowCollaboration"]),
+            "skip_triage" => bool_or_nil(sp["skipTriage"]),
+            "award_rep" => bool_or_nil(sp["awardRep"]),
+            "has_updates" => bool_or_nil(sp["hasUpdates"]),
+            "average_payout" => money_from_hash(sp["averagePayout"]),
+            "total_payout" => money_from_hash(sp["totalPayout"]),
+            "accepted_submission_count" => nonneg_int_or_nil(sp["acceptedSubmissionCount"]),
+            "submission_count" => nonneg_int_or_nil(sp["submissionCount"]),
+            "testing_requirements" => testing_requirements_from_public_scope(sp),
+            "bounty_tables" => bounty_tables_from_public_scope(sp)
           }
         )
       end
@@ -666,17 +870,64 @@ module VdpAtlasScraper
         nil
       end
 
-      def map_asset(a, bounty_tier: nil)
+      def presence(val)
+        s = val.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(val)
+        [true, false].include?(val) ? val : nil
+      end
+
+      def num_or_nil(val)
+        return nil unless val.is_a?(Numeric)
+        return val.to_i if val.is_a?(Float) && val.finite? && val == val.truncate
+
+        val
+      end
+
+      def nonneg_int_or_nil(val)
+        return nil unless val.is_a?(Numeric)
+        return nil if val.is_a?(Float) && !val.finite?
+
+        n = val.to_i
+        n.negative? ? nil : n
+      end
+
+      def normalize_http_url(raw)
+        val = presence(raw)
+        return nil if val.nil? || val.match?(/\s/)
+
+        uri = URI.parse(val)
+        return nil unless %w[http https].include?(uri.scheme&.downcase) && !uri.host.to_s.empty?
+
+        val
+      rescue URI::InvalidURIError
+        nil
+      end
+
+      def map_asset(a, bounty_tier: nil, asset_meta_by_id: {})
         tname = type_name_of(a["typeId"].to_i).strip
         return nil if tname.empty? || tname == "_"
 
         target = a["name"].to_s.strip
         return nil if target.empty?
 
-        Model.asset(target, tname, bounty_tier: bounty_tier)
+        asset_id = presence(a["id"])
+        company_asset_id = presence(a["companyAssetId"])
+        meta = asset_meta_by_id[company_asset_id] || asset_meta_by_id[asset_id] || {}
+        Model.asset(
+          target,
+          tname,
+          bounty_tier: bounty_tier,
+          id: asset_id,
+          company_asset_id: company_asset_id,
+          required_skills: meta[:required_skills] || [],
+          source: meta[:source]
+        )
       end
 
-      def map_single_asset(ag, bounty_tier: nil)
+      def map_single_asset(ag, bounty_tier: nil, asset_meta_by_id: {})
         tid = ag["typeId"].to_i
         tid = 6 if tid.zero? # fallback "other"
         tname = type_name_of(tid)
@@ -686,14 +937,24 @@ module VdpAtlasScraper
         name = name.strip
         return nil if name.empty?
 
-        Model.asset(name, tname, bounty_tier: bounty_tier)
+        asset_id = presence(ag["id"])
+        company_asset_id = presence(ag["companyAssetId"])
+        meta = asset_meta_by_id[company_asset_id] || asset_meta_by_id[asset_id] || {}
+        Model.asset(
+          name,
+          tname,
+          bounty_tier: bounty_tier,
+          id: asset_id,
+          company_asset_id: company_asset_id,
+          required_skills: meta[:required_skills] || [],
+          source: meta[:source]
+        )
       end
 
       def bounty_value(bounty)
         v = bounty.is_a?(Hash) ? bounty["value"] : nil
         return 0 unless v.is_a?(Numeric)
 
-        # Emit whole-number rewards as integers without a trailing ".0".
         if v.is_a?(Float) && v.finite? && v == v.truncate
           v.to_i
         else
@@ -744,9 +1005,6 @@ module VdpAtlasScraper
         Country.host_of(name)
       end
 
-      # Equivalent of Go's url.PathEscape (encodePathSegment): alphanumerics
-      # and -_.~ pass through, as do $ & + : = @; / ; , ? and everything
-      # else is %-escaped.
       def path_escape(s)
         s.to_s.encode(Encoding::UTF_8).bytes.map do |b|
           ch = b.chr

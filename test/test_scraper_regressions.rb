@@ -1825,7 +1825,7 @@ class TestScraperRegressions < Minitest::Test
   end
 
   def test_initial_per_platform_data_and_scopes
-    # 1. HackerOne Hosted: bounty_table + eligible_for_bounty in scopes_by_id
+    # 1. HackerOne Hosted: v3 public GraphQL metadata + bounty_table minimums + scope asset metadata
     h1_http = Object.new
     h1_http.define_singleton_method(:get) do |_url, **_kw|
       VdpAtlasScraper::HttpClient::Response.new(200, '<meta name="csrf-token" content="tok">', {})
@@ -1838,8 +1838,32 @@ class TestScraperRegressions < Minitest::Test
               "structured_scopes" => {
                 "pageInfo" => { "hasNextPage" => false, "endCursor" => nil },
                 "nodes" => [
-                  { "asset_identifier" => "app.example.com", "asset_type" => "URL", "eligible_for_submission" => true, "eligible_for_bounty" => true },
-                  { "asset_identifier" => "docs.example.com", "asset_type" => "URL", "eligible_for_submission" => false, "eligible_for_bounty" => false }
+                  {
+                    "id" => ["gid://hackerone/StructuredScope/101"].pack("m0"),
+                    "asset_identifier" => "app.example.com",
+                    "asset_type" => "URL",
+                    "eligible_for_submission" => true,
+                    "eligible_for_bounty" => true,
+                    "max_severity" => "critical",
+                    "confidentiality_requirement" => "high",
+                    "integrity_requirement" => "high",
+                    "availability_requirement" => "medium",
+                    "created_at" => "2026-01-01T00:00:00.000Z",
+                    "updated_at" => "2026-02-01T12:30:00.000Z"
+                  },
+                  {
+                    "id" => ["gid://hackerone/StructuredScope/102"].pack("m0"),
+                    "asset_identifier" => "docs.example.com",
+                    "asset_type" => "URL",
+                    "eligible_for_submission" => false,
+                    "eligible_for_bounty" => false,
+                    "max_severity" => "none",
+                    "confidentiality_requirement" => nil,
+                    "integrity_requirement" => nil,
+                    "availability_requirement" => nil,
+                    "created_at" => "2026-01-03T00:00:00.000Z",
+                    "updated_at" => "2026-01-04T00:00:00.000Z"
+                  }
                 ]
               }
             }
@@ -1863,10 +1887,33 @@ class TestScraperRegressions < Minitest::Test
                   "website" => "https://example.com",
                   "base_bounty" => 250,
                   "currency" => "usd",
+                  "started_accepting_at" => "2025-10-01T00:00:00.000Z",
+                  "launched_at" => "2025-10-02T00:00:00.000Z",
+                  "response_efficiency_percentage" => 95,
+                  "response_efficiency_indicator" => "ok",
+                  "resolved_report_count" => 12,
+                  "allows_bounty_splitting" => true,
+                  "allows_private_disclosure" => false,
+                  "offers_swag" => true,
+                  "top_bounty_lower_amount" => 5000,
+                  "top_bounty_upper_amount" => 15000,
+                  "minimum_bounty_table_value" => 100,
+                  "maximum_bounty_table_value" => 15000,
+                  "profile_picture" => "https://profile-photos.hackerone-user-content.com/acme.png",
                   "external_program" => nil,
                   "bounty_table" => {
+                    "use_range" => true,
+                    "updated_at" => "2026-06-01T00:00:00.000Z",
                     "bounty_table_rows" => {
-                      "nodes" => [{ "low" => 250, "medium" => 1000, "high" => 5000, "critical" => 15000 }]
+                      "nodes" => [
+                        {
+                          "id" => ["gid://hackerone/BountyTableRow/9"].pack("m0"),
+                          "low_minimum" => 100, "low" => 250,
+                          "medium_minimum" => 500, "medium" => 1000,
+                          "high_minimum" => 2500, "high" => 5000,
+                          "critical_minimum" => 7500, "critical" => 15000
+                        }
+                      ]
                     }
                   }
                 }
@@ -1880,66 +1927,205 @@ class TestScraperRegressions < Minitest::Test
 
     h1 = VdpAtlasScraper::Platforms::HackerOneHosted.new(http: h1_http)
     h1_progs = h1.scrape
-    assert_equal 2, VdpAtlasScraper::Platforms::HackerOneHosted.schema_version
+    assert_equal 3, VdpAtlasScraper::Platforms::HackerOneHosted.schema_version
     assert_equal 1, h1_progs.length
+    assert_equal 100, h1_progs[0]["reward_min"]
+    assert_equal 15000, h1_progs[0]["reward_max"]
+    assert_equal "USD", h1_progs[0].dig("platform_data", "currency")
     assert_equal "acme", h1_progs[0].dig("platform_data", "handle")
     assert_equal "42", h1_progs[0].dig("platform_data", "native_id")
     assert_equal "public_mode", h1_progs[0].dig("platform_data", "team_state")
     assert_equal 250, h1_progs[0].dig("platform_data", "base_bounty")
-    assert_equal [{ "low" => 250, "medium" => 1000, "high" => 5000, "critical" => 15000 }], h1_progs[0].dig("platform_data", "bounty_table")
-    assert_equal [{ "target" => "app.example.com", "type" => "url", "eligible_for_bounty" => true }], h1.scopes_by_id["h1-hosted-42"]["in_scope"]
-    assert_equal [{ "target" => "docs.example.com", "type" => "url", "eligible_for_bounty" => false }], h1.scopes_by_id["h1-hosted-42"]["out_of_scope"]
+    assert_equal 95, h1_progs[0].dig("platform_data", "response_efficiency_percentage")
+    assert_equal true, h1_progs[0].dig("platform_data", "bounty_table_use_range")
+    assert_equal "2026-06-01T00:00:00Z", h1_progs[0].dig("platform_data", "bounty_table_updated_at")
+    assert_equal "https://profile-photos.hackerone-user-content.com/acme.png", h1_progs[0].dig("platform_data", "logo_url")
+    assert_equal [{
+      "id" => "9",
+      "low_minimum" => 100, "low" => 250,
+      "medium_minimum" => 500, "medium" => 1000,
+      "high_minimum" => 2500, "high" => 5000,
+      "critical_minimum" => 7500, "critical" => 15000
+    }], h1_progs[0].dig("platform_data", "bounty_table")
+    assert_equal "101", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["id"]
+    assert_equal "critical", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["max_severity"]
+    assert_equal "high", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["confidentiality_requirement"]
+    assert_equal "2026-02-01T12:30:00Z", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["updated_at"]
 
-    # 2. Intigriti: platform_data (ISO-8601 UTC scope_updated_at) + bounty_tier in scopes_by_id
+    # 1b. HackerOne External: offers_rewards, thanks_url, and logo_url (placeholder stripped)
+    h1_ext_http = Object.new
+    h1_ext_http.define_singleton_method(:get) do |_url, **_kw|
+      VdpAtlasScraper::HttpClient::Response.new(200, '<meta name="csrf-token" content="tok">', {})
+    end
+    h1_ext_http.define_singleton_method(:post_json) do |_url, _payload, **_kw|
+      body = {
+        "data" => {
+          "teams" => {
+            "pageInfo" => { "hasNextPage" => false, "endCursor" => nil },
+            "nodes" => [
+              {
+                "id" => ["gid://hackerone/Engagements::Legacy/77"].pack("m0"),
+                "handle" => "ext-acme",
+                "name" => "Ext Acme",
+                "url" => "https://hackerone.com/ext-acme",
+                "website" => "https://ext.example",
+                "external_program" => {
+                  "id" => ["gid://hackerone/ExternalProgram/11"].pack("m0"),
+                  "_id" => "11",
+                  "handle" => "ext-acme",
+                  "name" => "Ext Acme",
+                  "policy_url" => "https://ext.example/security",
+                  "disclosure_url" => "https://ext.example/report",
+                  "disclosure_email" => "security@ext.example",
+                  "offers_rewards" => true,
+                  "thanks_url" => "https://ext.example/thanks",
+                  "profile_picture" => "/assets/global-elements/add-team-placeholder.png"
+                }
+              }
+            ]
+          }
+        }
+      }.to_json
+      VdpAtlasScraper::HttpClient::Response.new(200, body, {})
+    end
+    h1_ext = VdpAtlasScraper::Platforms::HackerOneExternal.new(http: h1_ext_http)
+    h1_ext_progs = h1_ext.scrape
+    assert_equal 3, VdpAtlasScraper::Platforms::HackerOneExternal.schema_version
+    assert_equal true, h1_ext_progs[0].dig("platform_data", "offers_rewards")
+    assert_equal "https://ext.example/thanks", h1_ext_progs[0].dig("platform_data", "thanks_url")
+    assert_nil h1_ext_progs[0].dig("platform_data", "logo_url")
+
+    # 2. Intigriti: safe_harbor from rulesOfEngagements, bounty_tables, payouts, submissions, testing_requirements, required_skills, source
     ig = VdpAtlasScraper::Platforms::Intigriti.new
     hit = {
       "programId" => "prog-uuid-1",
       "companyHandle" => "acme",
+      "companyName" => "Acme NV",
+      "companySustainable" => true,
       "handle" => "web",
       "name" => "Acme Web",
       "status" => 3,
       "confidentialityLevel" => 4,
       "tacRequired" => false,
       "twoFactorRequired" => false,
+      "industry" => "software",
+      "industryName" => "Software",
+      "programType" => "Bug bounty program",
+      "createdAt" => 1700000000,
+      "lastSubmissionAt" => 1700000100,
+      "lastUpdatedAt" => 1700000200,
       "minBounty" => { "value" => 50, "currency" => "EUR" },
       "maxBounty" => { "value" => 5000, "currency" => "EUR" }
     }
     sp = {
+      "allowCollaboration" => true,
+      "skipTriage" => false,
+      "awardRep" => true,
+      "hasUpdates" => true,
+      "averagePayout" => { "value" => 500.0, "currency" => "EUR" },
+      "totalPayout" => { "value" => 10000.0, "currency" => "EUR" },
+      "acceptedSubmissionCount" => 15,
+      "submissionCount" => 80,
+      "rulesOfEngagements" => [
+        {
+          "createdAt" => 1700000000,
+          "content" => {
+            "content" => {
+              "safeHarbour" => true,
+              "testingRequirements" => {
+                "automatedTooling" => 5,
+                "intigritiMe" => true,
+                "requestHeader" => "X-Intigriti-Username:{Username}",
+                "userAgent" => ""
+              }
+            }
+          }
+        }
+      ],
+      "bountyTables" => [
+        {
+          "createdAt" => 1700000000,
+          "content" => {
+            "currency" => "EUR",
+            "bountyRows" => [
+              {
+                "bountyTierId" => 3,
+                "bountyRanges" => [
+                  {
+                    "minScore" => 0.1, "maxScore" => 3.9,
+                    "minBounty" => { "value" => 50.0, "currency" => "EUR" },
+                    "maxBounty" => { "value" => 500.0, "currency" => "EUR" }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "assetsMetadata" => [
+        {
+          "assetId" => "ca-1",
+          "requiredSkills" => %w[web_hacking api],
+          "source" => "https://play.google.com/store/apps/details?id=eu.acme.app"
+        }
+      ],
       "assetsCollection" => [
         {
           "createdAt" => 1700000000,
           "content" => {
             "assetsAndGroups" => [
-              { "name" => "app.acme.eu", "typeId" => 1, "bountyTierId" => 4 },
-              { "name" => "tier4.acme.eu", "typeId" => 1, "bountyTierId" => 6 },
-              { "name" => "tier5.acme.eu", "typeId" => 1, "bountyTierId" => 7 },
-              { "name" => "staging.acme.eu", "typeId" => 1, "bountyTierId" => 5 }
+              { "id" => "a-1", "companyAssetId" => "ca-1", "name" => "app.acme.eu", "typeId" => 1, "bountyTierId" => 4 },
+              { "id" => "a-2", "companyAssetId" => "ca-2", "name" => "tier4.acme.eu", "typeId" => 1, "bountyTierId" => 6 },
+              { "id" => "a-3", "companyAssetId" => "ca-3", "name" => "tier5.acme.eu", "typeId" => 1, "bountyTierId" => 7 },
+              { "id" => "a-4", "companyAssetId" => "ca-4", "name" => "staging.acme.eu", "typeId" => 1, "bountyTierId" => 5 }
             ]
           }
         }
       ]
     }
     ig_prog = ig.send(:map_program, hit, sp)
-    assert_equal 2, VdpAtlasScraper::Platforms::Intigriti.schema_version
-    assert_equal "acme", ig_prog.dig("platform_data", "company_handle")
-    assert_equal "prog-uuid-1", ig_prog.dig("platform_data", "native_id")
-    assert_equal "open", ig_prog.dig("platform_data", "status")
-    assert_equal "public", ig_prog.dig("platform_data", "confidentiality_level")
-    assert_equal false, ig_prog.dig("platform_data", "tac_required")
-    assert_equal "2023-11-14T22:13:20Z", ig_prog.dig("platform_data", "scope_updated_at")
-    assert_equal [
-      { "target" => "app.acme.eu", "type" => "url", "bounty_tier" => "Tier 1" },
-      { "target" => "tier4.acme.eu", "type" => "url", "bounty_tier" => "Tier 4" },
-      { "target" => "tier5.acme.eu", "type" => "url", "bounty_tier" => "Tier 5" }
-    ], ig.scopes_by_id["ig-acme-web"]["in_scope"]
-    assert_equal [{ "target" => "staging.acme.eu", "type" => "url", "bounty_tier" => "Out of scope" }], ig.scopes_by_id["ig-acme-web"]["out_of_scope"]
+    assert_equal 3, VdpAtlasScraper::Platforms::Intigriti.schema_version
+    assert_equal "stated", ig_prog["safe_harbor"]
+    assert_equal "Acme NV", ig_prog.dig("platform_data", "company_name")
+    assert_equal true, ig_prog.dig("platform_data", "company_sustainable")
+    assert_equal "Software", ig_prog.dig("platform_data", "industry_name")
+    assert_equal "Bug bounty program", ig_prog.dig("platform_data", "program_type")
+    assert_equal({ "value" => 500, "currency" => "EUR" }, ig_prog.dig("platform_data", "average_payout"))
+    assert_equal({ "value" => 10000, "currency" => "EUR" }, ig_prog.dig("platform_data", "total_payout"))
+    assert_equal 15, ig_prog.dig("platform_data", "accepted_submission_count")
+    assert_equal 80, ig_prog.dig("platform_data", "submission_count")
+    assert_equal({
+      "automated_tooling" => 5,
+      "intigriti_me" => true,
+      "request_header" => "X-Intigriti-Username:{Username}",
+      "user_agent" => nil
+    }, ig_prog.dig("platform_data", "testing_requirements"))
+    assert_equal 1, ig_prog.dig("platform_data", "bounty_tables").length
+    assert_equal "Tier 2", ig_prog.dig("platform_data", "bounty_tables", 0, "bounty_tier")
+    assert_equal %w[api web_hacking], ig.scopes_by_id["ig-acme-web"]["in_scope"][0]["required_skills"]
+    assert_equal "https://play.google.com/store/apps/details?id=eu.acme.app", ig.scopes_by_id["ig-acme-web"]["in_scope"][0]["source"]
+    assert_equal "Out of scope", ig.scopes_by_id["ig-acme-web"]["out_of_scope"][0]["bounty_tier"]
 
-    # 3. YesWeHack: platform_data (business_unit.currency avoids EUR hardcoding) + scopes_by_id
+    # 3. YesWeHack: bounty/vdp list fallback, response time, languages, stats, reward_grid, asset linkage
     ywh = VdpAtlasScraper::Platforms::YesWeHack.new
     ywh_responses = {
       "https://api.yeswehack.com/programs?page=1" => [
         {
-          "items" => [{ "slug" => "acme-ywh", "title" => "Acme YWH", "disabled" => false, "managed" => true, "country" => "US", "activity_area" => "Tech", "bounty_reward_min" => 100, "bounty_reward_max" => 3000 }],
+          "items" => [
+            {
+              "slug" => "acme-ywh", "title" => "Acme YWH", "disabled" => false,
+              "managed" => true, "country" => "US", "activity_area" => "Tech",
+              "bounty" => true, "vdp" => false, "type" => "bug-bounty",
+              "average_first_response_time" => 1, "hunter_audience" => "verified",
+              "bounty_reward_min" => 100, "bounty_reward_max" => 3000
+            },
+            {
+              "slug" => "gov-vdp", "title" => "Gov VDP", "disabled" => false,
+              "managed" => true, "country" => "SG", "activity_area" => "Gov",
+              "bounty" => false, "vdp" => true, "type" => "vdp-in-app",
+              "average_first_response_time" => 2
+            }
+          ],
           "pagination" => { "results_per_page" => 20 }
         }.to_json,
         200
@@ -1947,35 +2133,67 @@ class TestScraperRegressions < Minitest::Test
       "https://api.yeswehack.com/programs/acme-ywh" => [
         {
           "disabled" => false,
+          "bounty" => true,
+          "vdp" => false,
           "gift" => false,
           "hall_of_fame" => true,
           "last_update_at" => "2026-12-28T11:00:00+01:00",
+          "supported_languages" => %w[GB FR],
+          "report_collaboration_active" => true,
+          "report_count_per_scope" => false,
+          "report_submission_cost" => 2,
+          "scopes_count" => 1,
+          "systemic_issue_rule_enabled" => false,
+          "leakage_rule_enabled" => true,
+          "user_agent" => "Acme-YWH",
+          "qualifying_vulnerability" => ["SQLi"],
+          "non_qualifying_vulnerability" => ["Clickjacking"],
+          "thumbnail" => { "url" => "https://cdn-yeswehack.com/program/thumbnail/acme" },
+          "stats" => {
+            "average_first_time_response" => 1,
+            "average_reward" => 75000,
+            "max_reward" => 300000,
+            "total_reports" => 120,
+            "total_reports_current_month" => 10,
+            "total_reports_last24_hours" => 1,
+            "total_reports_last7_days" => 4
+          },
+          "reward_grid_high" => { "bounty_low" => 100, "bounty_medium" => 300, "bounty_high" => 1000, "bounty_critical" => 3000 },
           "business_unit" => { "name" => "Acme Corp", "slug" => "acme-corp", "currency" => "USD" },
-          "scopes" => [{ "scope" => "api.acme.fr", "scope_type" => "api" }],
+          "scopes" => [{ "scope" => "api.acme.fr", "scope_type" => "api", "scope_type_name" => "API", "asset_value" => "HIGH" }],
           "out_of_scope" => ["blog.acme.fr"]
+        }.to_json,
+        200
+      ],
+      "https://api.yeswehack.com/programs/gov-vdp" => [
+        {
+          "disabled" => false,
+          "bounty" => nil,
+          "vdp" => nil,
+          "business_unit" => { "name" => "Gov", "slug" => "gov", "currency" => "USD" },
+          "scopes" => [{ "scope" => "portal.gov.sg", "scope_type" => "web-application", "scope_type_name" => "Web application", "asset_value" => "CRITICAL" }],
+          "out_of_scope" => []
         }.to_json,
         200
       ]
     }
     ywh.define_singleton_method(:fetch) { |url| ywh_responses.fetch(url) }
     ywh_progs = ywh.scrape
-    assert_equal 2, VdpAtlasScraper::Platforms::YesWeHack.schema_version
+    assert_equal 3, VdpAtlasScraper::Platforms::YesWeHack.schema_version
     assert_equal "USD", ywh_progs[0]["reward_currency"]
     assert_equal "US", ywh_progs[0]["country_code"]
     assert_equal "platform", ywh_progs[0]["country_basis"]
-    assert_equal({
-      "slug" => "acme-ywh",
-      "business_unit_name" => "Acme Corp",
-      "business_unit_slug" => "acme-corp",
-      "business_unit_currency" => "USD",
-      "country" => "US",
-      "activity_area" => "Tech",
-      "gift" => false,
-      "hall_of_fame" => true,
-      "last_update_at" => "2026-12-28T10:00:00Z"
-    }, ywh_progs[0]["platform_data"])
-    assert_equal [{ "target" => "api.acme.fr", "type" => "api" }], ywh.scopes_by_id["ywh-acme-ywh"]["in_scope"]
-    assert_equal [{ "target" => "blog.acme.fr", "type" => "other" }], ywh.scopes_by_id["ywh-acme-ywh"]["out_of_scope"]
+    assert_equal true, ywh_progs[0].dig("platform_data", "bounty")
+    assert_equal false, ywh_progs[0].dig("platform_data", "vdp")
+    assert_equal %w[GB FR], ywh_progs[0].dig("platform_data", "supported_languages")
+    assert_equal "HIGH", ywh.scopes_by_id["ywh-acme-ywh"]["in_scope"][0]["asset_value"]
+    assert_equal "API", ywh.scopes_by_id["ywh-acme-ywh"]["in_scope"][0]["scope_type_name"]
+    assert_nil ywh.scopes_by_id["ywh-acme-ywh"]["out_of_scope"][0]["asset_value"]
+    assert_equal 1000, ywh_progs[0].dig("platform_data", "reward_grid", "high", "bounty_high")
+    assert_equal false, ywh_progs[1]["offers_bounties"]
+    assert_equal false, ywh_progs[1].dig("platform_data", "bounty")
+    assert_equal true, ywh_progs[1].dig("platform_data", "vdp")
+    assert_equal "vdp-in-app", ywh_progs[1].dig("platform_data", "program_type")
 
     # 3a. YesWeHack unsupported platform country code (e.g. IM) falls back to domain derivation
     ywh_im = VdpAtlasScraper::Platforms::YesWeHack.new
@@ -2003,21 +2221,44 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "domain", ywh_im_progs[0]["country_basis"]
     assert_equal "IM", ywh_im_progs[0].dig("platform_data", "country")
 
-    # 3b. Bugcrowd: safeHarborStatus, paused engagement state, group_id, and sidecar group_index
+    # 3b. Bugcrowd: serviceLevel -> managed, engagement/catalog metadata, target identity fields & tags
     bc_brief = {
       "data" => {
         "brief" => {
+          "id" => "brief-uuid-1",
           "name" => "Acme BC",
+          "collaborationEnabled" => true,
+          "industryTagId" => "ind-uuid-1",
           "safeHarborStatus" => { "status" => "partial", "label" => "Partial safe harbor" }
         },
-        "engagement" => { "state" => "in_progress_paused" },
+        "engagement" => {
+          "id" => "eng-uuid-1",
+          "bountyId" => "bnty-uuid-1",
+          "code" => "acme-bc",
+          "startsAt" => "2026-01-01T00:00:00Z",
+          "endsAt" => nil,
+          "state" => "in_progress_paused"
+        },
+        "engagementConfiguration" => {
+          "participation" => "open",
+          "crowdSelectionStrategy" => "none"
+        },
         "scope" => [
           {
             "id" => "grp-uuid-1",
             "name" => "Web Apps",
             "inScope" => true,
             "rewardRangeData" => { "1" => { "min" => 1000, "max" => 5000 }, "programMax" => 5000 },
-            "targets" => [{ "uri" => "https://app.acme.example", "category" => "website" }]
+            "targets" => [
+              {
+                "id" => "tgt-uuid-1",
+                "uri" => "https://app.acme.example",
+                "name" => "Acme App",
+                "ipAddress" => "192.0.2.10",
+                "category" => "website",
+                "tags" => [{ "name" => "API Testing" }, { "name" => "OWASP" }]
+              }
+            ]
           }
         ]
       }
@@ -2029,12 +2270,35 @@ class TestScraperRegressions < Minitest::Test
       "https://bugcrowd.com/engagements/acme-bc/changelog/v1.json" => [bc_brief, 200]
     }
     bc.define_singleton_method(:fetch) { |url, _ctx| bc_responses.fetch(url) }
-    bc_prog = bc.send(:fetch_program, "/engagements/acme-bc", "2026-12-29", category: "bug_bounty")
+    catalog_entry = {
+      "industryName" => "Software",
+      "isDemo" => false,
+      "scopeRank" => 3,
+      "serviceLevel" => "Self-managed",
+      "accessStatus" => "open",
+      "logoUrl" => "https://logos.bugcrowdusercontent.com/acme.png",
+      "productEngagementType" => { "label" => "Bug Bounty", "iconVariant" => "bug-bounty" },
+      "rewardSummary" => { "summary" => "Points - $5,000", "minReward" => "Points", "maxReward" => "$5,000" }
+    }
+    bc_prog = bc.send(:fetch_program, "/engagements/acme-bc", "2026-12-30", category: "bug_bounty", catalog_entry: catalog_entry)
+    assert_equal 3, VdpAtlasScraper::Platforms::Bugcrowd.schema_version
+    assert_equal false, bc_prog["managed"]
     assert_equal "partial", bc_prog["safe_harbor"]
     assert_equal "paused", bc_prog["submission_state"]
+    assert_equal "Self-managed", bc_prog.dig("platform_data", "service_level")
+    assert_equal "Points", bc_prog.dig("platform_data", "reward_summary", "min_reward")
     assert_equal "grp-uuid-1", bc_prog.dig("platform_data", "reward_ranges", 0, "group_id")
     assert_equal "Web Apps", bc_prog.dig("platform_data", "reward_ranges", 0, "group_name")
-    assert_equal [{ "target" => "https://app.acme.example", "type" => "website", "group_index" => 0 }], bc.scopes_by_id["bc-acme-bc"]["in_scope"]
+    assert_equal [{
+      "target" => "https://app.acme.example",
+      "type" => "website",
+      "group_index" => 0,
+      "id" => "tgt-uuid-1",
+      "uri" => "https://app.acme.example",
+      "name" => "Acme App",
+      "ip_address" => "192.0.2.10",
+      "tags" => ["API Testing", "OWASP"]
+    }], bc.scopes_by_id["bc-acme-bc"]["in_scope"]
     assert_equal "open", bc.send(:submission_state_of, "in_progress")
     assert_equal "paused", bc.send(:submission_state_of, "in_progress_paused")
     assert_nil bc.send(:submission_state_of, "unexpected_state")
@@ -2053,6 +2317,42 @@ class TestScraperRegressions < Minitest::Test
     )
     assert_equal 2, scopes_map["dup-prog"]["in_scope"].length
     assert_equal({ "in_scope" => [{ "target" => "a.example", "type" => "web" }, { "target" => "b.example", "type" => "web" }], "out_of_scope" => [] }, VdpAtlasScraper::Model.clean_scope_entry(scopes_map["dup-prog"]))
+
+    # 5. Cross-repo validation against companion vdp-atlas validate_platforms.py
+    validator = File.expand_path("../../vdp-atlas/scripts/validate_platforms.py", __dir__)
+    if File.exist?(validator)
+      require "tmpdir"
+      require "fileutils"
+      Dir.mktmpdir do |tmp|
+        plat_dir = File.join(tmp, "data", "platforms")
+        scopes_dir = File.join(plat_dir, "scopes")
+        FileUtils.mkdir_p(scopes_dir)
+        synced_at = "2026-12-30"
+        {
+          "hackerone-hosted" => [h1_progs, h1.scopes_by_id],
+          "hackerone-external" => [h1_ext_progs, nil],
+          "bugcrowd" => [[bc_prog], bc.scopes_by_id],
+          "intigriti" => [[ig_prog], ig.scopes_by_id],
+          "yeswehack" => [ywh_progs, ywh.scopes_by_id]
+        }.each do |plat, (progs, smap)|
+          File.write(
+            File.join(plat_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 3, "platform" => plat, "synced_at" => synced_at, "programs" => progs }) + "\n"
+          )
+          next if smap.nil?
+
+          clean = smap.transform_values { |v| VdpAtlasScraper::Model.clean_scope_entry(v) }
+          File.write(
+            File.join(scopes_dir, "#{plat}.json"),
+            JSON.pretty_generate({ "schema_version" => 3, "platform" => plat, "synced_at" => synced_at, "scopes" => clean }) + "\n"
+          )
+        end
+        countries_src = File.expand_path("../../vdp-atlas/data/countries.json", __dir__)
+        FileUtils.cp(countries_src, File.join(tmp, "data", "countries.json")) if File.exist?(countries_src)
+        out = `python3 #{validator} #{File.join(tmp, "data")} 2>&1`
+        assert $?.success?, "validate_platforms.py failed:\n#{out}"
+      end
+    end
   end
 
   def test_intigriti_uses_researcher_api_with_pat_and_maps_fields

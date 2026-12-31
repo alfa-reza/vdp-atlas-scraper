@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "time"
+
 module VdpAtlasScraper
   module Platforms
     # HackerOne (Hosted): programs genuinely hosted on HackerOne with
@@ -22,10 +24,21 @@ module VdpAtlasScraper
             nodes {
               handle, id, name, offers_bounties, submission_state, state, triage_active, url, website,
               base_bounty, currency,
+              started_accepting_at, launched_at,
+              response_efficiency_percentage, response_efficiency_indicator,
+              resolved_report_count, allows_bounty_splitting,
+              allows_private_disclosure, offers_swag,
+              top_bounty_lower_amount, top_bounty_upper_amount,
+              minimum_bounty_table_value, maximum_bounty_table_value,
+              profile_picture(size: medium),
               external_program { id },
               bounty_table {
+                use_range, updated_at,
                 bounty_table_rows {
-                  nodes { low, medium, high, critical }
+                  nodes {
+                    id, low_minimum, low, medium_minimum, medium,
+                    high_minimum, high, critical_minimum, critical
+                  }
                 }
               }
             }
@@ -39,7 +52,9 @@ module VdpAtlasScraper
             structured_scopes(first: 100, after: $after, archived: false) {
               pageInfo { endCursor, hasNextPage },
               nodes {
-                asset_identifier, asset_type, eligible_for_bounty, eligible_for_submission
+                id, asset_identifier, asset_type, eligible_for_bounty, eligible_for_submission,
+                max_severity, confidentiality_requirement, integrity_requirement,
+                availability_requirement, created_at, updated_at
               }
             }
           }
@@ -56,7 +71,7 @@ module VdpAtlasScraper
       end
 
       def self.schema_version
-        2
+        3
       end
 
       def scrape(limit: 0)
@@ -129,21 +144,22 @@ module VdpAtlasScraper
       private
 
       def build_platform_data(team, handle, gid_num)
-        native_id = gid_num.positive? ? gid_num.to_s : (team["id"].to_s.strip.empty? ? nil : team["id"].to_s.strip)
-        team_state = team["state"].to_s.strip
-        team_state = nil if team_state.empty?
-        triage = team["triage_active"]
-        triage = nil unless [true, false].include?(triage)
-        base = normalize_number(team["base_bounty"])
-
-        rows = team.dig("bounty_table", "bounty_table_rows", "nodes") || []
+        native_id = decode_id(team["id"], gid_num)
+        curr = presence(team["currency"])&.upcase
+        bt = team["bounty_table"].is_a?(Hash) ? team["bounty_table"] : {}
+        rows = bt.dig("bounty_table_rows", "nodes") || []
         bounty_table = rows.filter_map do |row|
           next unless row.is_a?(Hash)
 
           {
+            "id" => decode_id(row["id"]),
+            "low_minimum" => normalize_number(row["low_minimum"]),
             "low" => normalize_number(row["low"]),
+            "medium_minimum" => normalize_number(row["medium_minimum"]),
             "medium" => normalize_number(row["medium"]),
+            "high_minimum" => normalize_number(row["high_minimum"]),
             "high" => normalize_number(row["high"]),
+            "critical_minimum" => normalize_number(row["critical_minimum"]),
             "critical" => normalize_number(row["critical"])
           }
         end
@@ -151,11 +167,60 @@ module VdpAtlasScraper
         {
           "handle" => handle,
           "native_id" => native_id,
-          "team_state" => team_state,
-          "triage_active" => triage,
-          "base_bounty" => base,
+          "team_state" => presence(team["state"]),
+          "triage_active" => bool_or_nil(team["triage_active"]),
+          "base_bounty" => normalize_number(team["base_bounty"]),
+          "currency" => curr,
+          "started_accepting_at" => normalize_iso_utc(team["started_accepting_at"]),
+          "launched_at" => normalize_iso_utc(team["launched_at"]),
+          "response_efficiency_percentage" => nonneg_int_or_nil(team["response_efficiency_percentage"]),
+          "response_efficiency_indicator" => presence(team["response_efficiency_indicator"]),
+          "resolved_report_count" => nonneg_int_or_nil(team["resolved_report_count"]),
+          "allows_bounty_splitting" => bool_or_nil(team["allows_bounty_splitting"]),
+          "allows_private_disclosure" => bool_or_nil(team["allows_private_disclosure"]),
+          "offers_swag" => bool_or_nil(team["offers_swag"]),
+          "top_bounty_lower_amount" => normalize_number(team["top_bounty_lower_amount"]),
+          "top_bounty_upper_amount" => normalize_number(team["top_bounty_upper_amount"]),
+          "minimum_bounty_table_value" => normalize_number(team["minimum_bounty_table_value"]),
+          "maximum_bounty_table_value" => normalize_number(team["maximum_bounty_table_value"]),
+          "bounty_table_use_range" => bool_or_nil(bt["use_range"]),
+          "bounty_table_updated_at" => normalize_iso_utc(bt["updated_at"]),
+          "logo_url" => normalize_http_url(team["profile_picture"]),
           "bounty_table" => bounty_table
         }
+      end
+
+      def decode_id(raw_gid, precomputed = nil)
+        gid_num = precomputed.nil? ? numeric_gid(raw_gid) : precomputed
+        return gid_num.to_s if gid_num.positive?
+
+        presence(raw_gid)
+      end
+
+      def presence(val)
+        s = val.to_s.strip
+        s.empty? ? nil : s
+      end
+
+      def bool_or_nil(val)
+        [true, false].include?(val) ? val : nil
+      end
+
+      def nonneg_int_or_nil(val)
+        return nil unless val.is_a?(Numeric)
+        return nil if val.is_a?(Float) && !val.finite?
+
+        n = val.to_i
+        n.negative? ? nil : n
+      end
+
+      def normalize_iso_utc(val)
+        str = presence(val)
+        return nil if str.nil?
+
+        Time.iso8601(str).utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+      rescue ArgumentError
+        nil
       end
 
       def normalize_number(val)
@@ -174,7 +239,7 @@ module VdpAtlasScraper
         rows.each do |row|
           next unless row.is_a?(Hash)
 
-          %w[low medium high critical].each do |tier|
+          %w[low_minimum low medium_minimum medium high_minimum high critical_minimum critical].each do |tier|
             v = row[tier]
             vals << v if v.is_a?(Numeric) && v.positive?
           end
@@ -210,9 +275,18 @@ module VdpAtlasScraper
             type = n["asset_type"].to_s.downcase.strip
             next if target.empty? || type.empty?
 
-            efb = n["eligible_for_bounty"]
-            efb = nil unless [true, false].include?(efb)
-            asset = Model.asset(target, type, eligible_for_bounty: efb)
+            asset = Model.asset(
+              target,
+              type,
+              eligible_for_bounty: bool_or_nil(n["eligible_for_bounty"]),
+              id: decode_id(n["id"]),
+              max_severity: presence(n["max_severity"]),
+              confidentiality_requirement: presence(n["confidentiality_requirement"]),
+              integrity_requirement: presence(n["integrity_requirement"]),
+              availability_requirement: presence(n["availability_requirement"]),
+              created_at: normalize_iso_utc(n["created_at"]),
+              updated_at: normalize_iso_utc(n["updated_at"])
+            )
             key = [asset["target"], asset["type"]]
             next if seen[key]
 

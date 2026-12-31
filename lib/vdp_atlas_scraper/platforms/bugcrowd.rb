@@ -352,6 +352,7 @@ module VdpAtlasScraper
 
       def managed_from_service_level(service_level)
         sl = presence(service_level)
+        # Core `managed` is a non-null boolean; preserve prior default when absent.
         return true if sl.nil?
 
         !sl.casecmp?("Self-managed")

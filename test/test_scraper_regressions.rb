@@ -1825,7 +1825,7 @@ class TestScraperRegressions < Minitest::Test
   end
 
   def test_initial_per_platform_data_and_scopes
-    # 1. HackerOne Hosted: v3 public GraphQL metadata + bounty_table minimums + scope asset metadata
+    # 1. HackerOne Hosted: reconciled public GraphQL metadata + bounty_table minimums + scope asset metadata
     h1_http = Object.new
     h1_http.define_singleton_method(:get) do |_url, **_kw|
       VdpAtlasScraper::HttpClient::Response.new(200, '<meta name="csrf-token" content="tok">', {})

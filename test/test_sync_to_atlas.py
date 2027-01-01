@@ -5,6 +5,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
 import sync_to_atlas  # noqa: E402
@@ -50,6 +51,33 @@ def atlas_repo_dir() -> pathlib.Path | None:
 
 
 class TestSyncToAtlas(unittest.TestCase):
+    def test_local_cli_requires_valid_checkout_and_accepted_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            staged = root / "staged"
+            atlas = root / "atlas"
+            staged.mkdir()
+            (atlas / "data" / "platforms").mkdir(parents=True)
+            (atlas / "scripts").mkdir()
+            (atlas / "scripts" / "validate_platforms.py").write_text(
+                "raise SystemExit(0)\n", encoding="utf-8"
+            )
+            args = ["sync_to_atlas.py", str(staged), str(atlas)]
+            with patch.object(sys, "argv", args), patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(1, sync_to_atlas.main())
+                doc = {"platform": "intigriti", "synced_at": "2026-12-12",
+                       "programs": [make_prog("ig-one")]}
+                (staged / "intigriti.json").write_text(json.dumps(doc), encoding="utf-8")
+                (staged / "intigriti.meta.json").write_text(
+                    json.dumps({"platform": "intigriti", "status": "complete"}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(0, sync_to_atlas.main())
+                self.assertEqual(0, sync_to_atlas.main())  # unchanged is valid
+                self.assertEqual(doc, json.loads(
+                    (atlas / "data" / "platforms" / "intigriti.json").read_text()
+                ))
+
     def test_partial_scrape_preserves_failed_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -225,12 +253,6 @@ class TestSyncToAtlas(unittest.TestCase):
             self.assertFalse((dest / "hackerone.json").exists())
             self.assertTrue((dest / "hackerone-hosted.json").is_file())
             self.assertTrue((dest / "hackerone-external.json").is_file())
-
-    def test_commit_message_omits_trigger_label(self):
-        self.assertEqual(
-            "chore(platforms): sync automated platform listings (2026-12-12)",
-            sync_to_atlas.build_commit_message("2026-12-12"),
-        )
 
     def test_limited_output_rejected_for_production_sync(self):
         with tempfile.TemporaryDirectory() as tmp:

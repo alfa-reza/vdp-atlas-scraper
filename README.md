@@ -55,7 +55,7 @@ CLI options:
 > [!IMPORTANT]
 > Use `--limit` for local testing only. Limited runs mark `<platform>.meta.json` with `"limited": true` and `"status": "partial"`, and are rejected by production synchronization.
 
-Optional environment variables are documented in [`.env.example`](.env.example). They must be exported in the process environment or configured in CircleCI (the CLI does not auto-load `.env`):
+Optional environment variables are documented in [`.env.example`](.env.example). They must be exported in the process environment or configured in the Atlas production CircleCI context (the CLI does not auto-load `.env`):
 
 - `FIRECRAWL_API_KEY` — required by Firecrawl-backed platforms (`secuna`, `redstorm` when gated) and used for optional Bug Bounty CH / SignalFisher enrichment.
 - `INTIGRITI_PAT` — optional Intigriti Researcher API personal access token. When set, Intigriti uses the official Researcher API and falls back to the legacy public scrape if the token is absent or the API fails.
@@ -86,7 +86,7 @@ bundle exec ruby -Ilib:test test/test_scraper_regressions.rb
 python3 -m unittest discover -s test -p 'test_*.py' -v
 ```
 
-CircleCI validates pull requests and pushes via `lint-and-test`, and syncs updated platform datasets to `alfa-reza/vdp-atlas` via `platform-sync` ([`.circleci/config.yml`](.circleci/config.yml)).
+CircleCI runs `lint-and-test` on pushes (and supported PRs) only; production synchronization is owned by [VDP Atlas CircleCI](https://github.com/alfa-reza/vdp-atlas). Atlas shallow-clones the latest reviewed `main`, records its SHA and applies the local metadata and sanity guards in `scripts/sync_to_atlas.py` before validating and publishing. No write or scraping credentials are needed for scraper CI ([`.circleci/config.yml`](.circleci/config.yml)).
 
 ## License
 

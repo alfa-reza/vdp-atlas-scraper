@@ -47,7 +47,7 @@ module VdpAtlasScraper
             card = cards_by_slug[slug] || {}
             map_program(slug, program_url, md, card: card, cards_by_name: cards_by_name)
           rescue StandardError => e
-            @failed_ids << Model.slugify("rs-#{slug}")
+            @failed_ids << Model.slugify("redstorm-#{slug}")
             warn "redstorm: skipping #{slug}: #{e.class}: #{e.message}"
             next
           end
@@ -147,7 +147,7 @@ module VdpAtlasScraper
           basis = "platform"
         end
 
-        pid = "rs-#{slug}"
+        pid = "redstorm-#{slug}"
         Model.record_scope(@scopes_by_id, pid, scope_in, scope_out, has_reward_max: !reward_max.nil?)
 
         platform_data = {

@@ -58,9 +58,9 @@ module VdpAtlasScraper
           next unless ok
 
           id = if prog[:username].empty?
-                 "bb-#{prog[:native_id]}"
+                 "bugbase-#{prog[:native_id]}"
                else
-                 "bb-#{prog[:username]}"
+                 "bugbase-#{prog[:username]}"
                end
           norm_id = Model.slugify(id)
           next if seen_ids[norm_id]

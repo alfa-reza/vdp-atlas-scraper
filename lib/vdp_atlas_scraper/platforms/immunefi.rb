@@ -94,7 +94,7 @@ module VdpAtlasScraper
           reward_min = derive_reward_min(p["rewards"], reward_max)
           currency = (reward_min || reward_max) ? "USD" : nil
 
-          pid = "im-#{slug}"
+          pid = "immunefi-#{slug}"
           unless hidden_scope
             Model.record_scope(@scopes_by_id, pid, scope_in, [], has_reward_max: !reward_max.nil?)
           end

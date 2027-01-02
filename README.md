@@ -69,7 +69,7 @@ Each successful scrape produces two files:
 | `<platform>.json` | Normalized program dataset |
 | `<platform>.meta.json` | Scrape integrity metadata used during synchronization |
 
-Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-platform` (open/paused programs run by HackerOne) and `hackerone-external` (external directory references that HackerOne does not run, without scope/reward verification). Unknown fields remain `null`, `safe_harbor` defaults to `"unknown"` (Intigriti's official API may emit `"stated"` when `rulesOfEngagement.content.safeHarbour` is true, and Bugcrowd emits `"stated"` or `"partial"` from `data.brief.safeHarborStatus.status`), and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
+Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-platform` (open/paused programs officially listed on HackerOne; `managed: false` records are not managed by HackerOne) and `hackerone-external` (external directory references that are not official HackerOne program listings, without scope/reward verification). Unknown fields remain `null`, `safe_harbor` defaults to `"unknown"` (Intigriti's official API may emit `"stated"` when `rulesOfEngagement.content.safeHarbour` is true, and Bugcrowd emits `"stated"` or `"partial"` from `data.brief.safeHarborStatus.status`), and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
 
 ## Testing & CI
 

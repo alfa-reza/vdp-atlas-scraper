@@ -4,9 +4,10 @@ require "time"
 
 module VdpAtlasScraper
   module Platforms
-    # HackerOne (Platform): programs genuinely run by HackerOne with
-    # open or paused submission state (excluding disabled, sandboxed,
-    # soft-launched, and external directory profiles).
+    # HackerOne (Platform): programs officially listed on HackerOne with
+    # open or paused submission state, whether or not HackerOne manages
+    # triage (excluding disabled, sandboxed, soft-launched, and external
+    # directory profiles, which are not official program listings).
     class HackerOnePlatform
       include VdpAtlasScraper::HackerOneBase
 

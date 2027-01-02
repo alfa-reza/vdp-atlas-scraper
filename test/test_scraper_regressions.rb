@@ -2895,22 +2895,22 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "USD", im_progs[0]["reward_currency"]
     assert_equal 2, im_progs[0]["scope_in_count"]
     assert_nil im_progs[0]["scope_out_count"]
-    assert_equal 2, im.scopes_by_id["im-demo-defi"]["in_scope"].length
-    assert_equal [], im.scopes_by_id["im-demo-defi"]["out_of_scope"]
-    refute im.scopes_by_id["im-demo-defi"]["in_scope"][0].key?("is_safe_harbor")
-    assert_includes [true, false], im.scopes_by_id["im-demo-defi"]["in_scope"][0]["is_primacy_of_impact"]
-    im_asset = im.scopes_by_id["im-demo-defi"]["in_scope"].find { |a| a["id"] == "99596" }
+    assert_equal 2, im.scopes_by_id["immunefi-demo-defi"]["in_scope"].length
+    assert_equal [], im.scopes_by_id["immunefi-demo-defi"]["out_of_scope"]
+    refute im.scopes_by_id["immunefi-demo-defi"]["in_scope"][0].key?("is_safe_harbor")
+    assert_includes [true, false], im.scopes_by_id["immunefi-demo-defi"]["in_scope"][0]["is_primacy_of_impact"]
+    im_asset = im.scopes_by_id["immunefi-demo-defi"]["in_scope"].find { |a| a["id"] == "99596" }
     assert_equal "2026-05-04T09:39:08Z", im_asset["added_at"]
     assert_equal 0, im_asset["revision"]
     assert_equal "Demo Vault", im_asset["description"]
-    im_asset2 = im.scopes_by_id["im-demo-defi"]["in_scope"].find { |a| a["id"] == "1HWax05ZGVCUGhWL0sNHQM" }
+    im_asset2 = im.scopes_by_id["immunefi-demo-defi"]["in_scope"].find { |a| a["id"] == "1HWax05ZGVCUGhWL0sNHQM" }
     assert_equal 2, im_asset2["revision"]
     assert_nil im_asset2["description"]
 
-    im_hidden = im_progs.find { |pr| pr["id"] == "im-hidden-defi" }
+    im_hidden = im_progs.find { |pr| pr["id"] == "immunefi-hidden-defi" }
     assert_nil im_hidden["scope_in_count"]
     assert_nil im_hidden["scope_out_count"]
-    refute im.scopes_by_id.key?("im-hidden-defi")
+    refute im.scopes_by_id.key?("immunefi-hidden-defi")
     assert_equal true, im_hidden.dig("platform_data", "hide_assets_in_scope")
     assert_equal [], im_hidden.dig("platform_data", "eligibility_criteria")
     assert_equal [], im_hidden.dig("platform_data", "poc_per_type_and_severity")
@@ -2920,12 +2920,12 @@ class TestScraperRegressions < Minitest::Test
     assert_equal [], im_hidden.dig("platform_data", "known_issues")
     assert_nil im_hidden["reward_min"]
 
-    im_fixed = im_progs.find { |pr| pr["id"] == "im-fixed-defi" }
+    im_fixed = im_progs.find { |pr| pr["id"] == "immunefi-fixed-defi" }
     assert_equal 250, im_fixed["reward_min"]
     assert_equal 0, im_fixed["scope_in_count"]
-    assert_equal [], im.scopes_by_id["im-fixed-defi"]["in_scope"]
+    assert_equal [], im.scopes_by_id["immunefi-fixed-defi"]["in_scope"]
 
-    im_inverted = im_progs.find { |pr| pr["id"] == "im-inverted-defi" }
+    im_inverted = im_progs.find { |pr| pr["id"] == "immunefi-inverted-defi" }
     assert_nil im_inverted["reward_min"]
     assert_equal 100, im_inverted["reward_max"]
 
@@ -3434,8 +3434,8 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 2, bb_progs.length
     assert_equal [], bb.failed_ids
 
-    bb_p1 = bb_progs.find { |p| p["id"] == "bb-demo-bounty" }
-    bb_p2 = bb_progs.find { |p| p["id"] == "bb-unresolved-vdp" }
+    bb_p1 = bb_progs.find { |p| p["id"] == "bugbase-demo-bounty" }
+    bb_p2 = bb_progs.find { |p| p["id"] == "bugbase-unresolved-vdp" }
     assert_equal "IN", bb_p1["country_code"]
     assert_equal "domain", bb_p1["country_basis"]
     assert_equal true, bb_p1["offers_bounties"]
@@ -3463,7 +3463,7 @@ class TestScraperRegressions < Minitest::Test
         "whitelist_requirements" => %w[email phone],
         "custom_whitelist_description" => "TestFlight ID"
       }],
-      bb.scopes_by_id["bb-demo-bounty"]["in_scope"]
+      bb.scopes_by_id["bugbase-demo-bounty"]["in_scope"]
     )
     assert_equal(
       [{
@@ -3473,7 +3473,7 @@ class TestScraperRegressions < Minitest::Test
         "total_submissions" => nil, "whitelist_requirements" => nil,
         "custom_whitelist_description" => nil
       }],
-      bb.scopes_by_id["bb-demo-bounty"]["out_of_scope"]
+      bb.scopes_by_id["bugbase-demo-bounty"]["out_of_scope"]
     )
     # Detail payload without the new keys: empty id lists, null logo
     assert_equal [], bb_p2.dig("platform_data", "require_whitelist")
@@ -3485,7 +3485,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal "paused", bb_p2["submission_state"]
     assert_nil bb_p2["scope_in_count"]
     assert_nil bb_p2["scope_out_count"]
-    refute bb.scopes_by_id.key?("bb-unresolved-vdp")
+    refute bb.scopes_by_id.key?("bugbase-unresolved-vdp")
 
     # --- SignalFisher (bugbountych) ---
     sf_pages = {

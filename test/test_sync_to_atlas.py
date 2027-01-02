@@ -201,9 +201,18 @@ class TestSyncToAtlas(unittest.TestCase):
                 json.dumps({"platform": "hackerone", "synced_at": "2026-12-11", "programs": old_h1}),
                 encoding="utf-8",
             )
+            (dest / "hackerone-hosted.json").write_text(
+                json.dumps({"platform": "hackerone-hosted", "synced_at": "2026-12-11", "programs": old_h1}),
+                encoding="utf-8",
+            )
+            (dest / "scopes").mkdir()
+            (dest / "scopes" / "hackerone-hosted.json").write_text(
+                json.dumps({"platform": "hackerone-hosted", "synced_at": "2026-12-11", "scopes": {}}),
+                encoding="utf-8",
+            )
 
-            hosted = make_prog("h1-hosted-101")
-            hosted["platform"] = "hackerone-hosted"
+            platform_prog = make_prog("h1-platform-101")
+            platform_prog["platform"] = "hackerone-platform"
             external = {
                 "id": "h1-ext-4834",
                 "platform": "hackerone-external",
@@ -227,12 +236,12 @@ class TestSyncToAtlas(unittest.TestCase):
                 "managed": False,
             }
 
-            (staged / "hackerone-hosted.json").write_text(
-                json.dumps({"platform": "hackerone-hosted", "synced_at": "2026-12-12", "programs": [hosted]}),
+            (staged / "hackerone-platform.json").write_text(
+                json.dumps({"platform": "hackerone-platform", "synced_at": "2026-12-12", "programs": [platform_prog]}),
                 encoding="utf-8",
             )
-            (staged / "hackerone-hosted.meta.json").write_text(
-                json.dumps({"platform": "hackerone-hosted", "status": "complete", "failed_ids": [], "enrichment_skipped": False}),
+            (staged / "hackerone-platform.meta.json").write_text(
+                json.dumps({"platform": "hackerone-platform", "status": "complete", "failed_ids": [], "enrichment_skipped": False}),
                 encoding="utf-8",
             )
             (staged / "hackerone-external.json").write_text(
@@ -247,11 +256,14 @@ class TestSyncToAtlas(unittest.TestCase):
             updated, unchanged, skipped_guard = sync_to_atlas.sync_staged_files(staged, dest)
             self.assertEqual([], unchanged)
             self.assertEqual([], skipped_guard)
-            self.assertIn("hackerone-hosted: 1", updated)
+            self.assertIn("hackerone-platform: 1", updated)
             self.assertIn("hackerone-external: 1", updated)
-            self.assertIn("hackerone: removed legacy file (migrated to hackerone-hosted)", updated)
+            self.assertIn("hackerone: removed legacy file hackerone.json (migrated to hackerone-platform)", updated)
+            self.assertIn("hackerone: removed legacy file hackerone-hosted.json (migrated to hackerone-platform)", updated)
             self.assertFalse((dest / "hackerone.json").exists())
-            self.assertTrue((dest / "hackerone-hosted.json").is_file())
+            self.assertFalse((dest / "hackerone-hosted.json").exists())
+            self.assertFalse((dest / "scopes" / "hackerone-hosted.json").exists())
+            self.assertTrue((dest / "hackerone-platform.json").is_file())
             self.assertTrue((dest / "hackerone-external.json").is_file())
 
     def test_limited_output_rejected_for_production_sync(self):
@@ -472,7 +484,7 @@ class TestSyncToAtlas(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Per-platform hosted update without staged sidecar is rejected (stale sidecar not left behind with new programs)
+            # 1. Per-platform platform-program update without staged sidecar is rejected (stale sidecar not left behind with new programs)
             new_prog = make_prog("ig-new")
             prog_bytes = (json.dumps({"schema_version": 2, "platform": "intigriti", "synced_at": "2026-12-11", "programs": [new_prog]}) + "\n").encode("utf-8")
             (staged / "intigriti.json").write_bytes(prog_bytes)

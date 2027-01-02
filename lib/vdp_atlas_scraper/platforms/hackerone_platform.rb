@@ -4,10 +4,10 @@ require "time"
 
 module VdpAtlasScraper
   module Platforms
-    # HackerOne (Hosted): programs genuinely hosted on HackerOne with
+    # HackerOne (Platform): programs genuinely run by HackerOne with
     # open or paused submission state (excluding disabled, sandboxed,
     # soft-launched, and external directory profiles).
-    class HackerOneHosted
+    class HackerOnePlatform
       include VdpAtlasScraper::HackerOneBase
 
       DIRECTORY_QUERY = <<~GRAPHQL
@@ -67,7 +67,7 @@ module VdpAtlasScraper
       attr_reader :scopes_by_id
 
       def self.platform_name
-        "hackerone-hosted"
+        "hackerone-platform"
       end
 
       def self.schema_version
@@ -79,7 +79,7 @@ module VdpAtlasScraper
         @scopes_by_id = {}
         new_session
         teams = fetch_directory(DIRECTORY_QUERY)
-        raise "hackerone-hosted: no programs found" if teams.empty?
+        raise "hackerone-platform: no programs found" if teams.empty?
 
         programs = []
         seen_pids = {}
@@ -96,14 +96,14 @@ module VdpAtlasScraper
           next if handle.empty?
 
           gid_num = numeric_gid(t["id"])
-          pid = gid_num.positive? ? "h1-hosted-#{gid_num}" : Model.slugify("h1-hosted-#{handle}")
+          pid = gid_num.positive? ? "h1-platform-#{gid_num}" : Model.slugify("h1-platform-#{handle}")
           next if seen_pids[pid]
 
           begin
             in_scope, out_scope = scopes(handle)
           rescue StandardError => e
             @failed_ids << pid
-            warn "hackerone-hosted: skipping #{handle}: #{e.class}: #{e.message}"
+            warn "hackerone-platform: skipping #{handle}: #{e.class}: #{e.message}"
             next
           end
 
@@ -314,6 +314,6 @@ module VdpAtlasScraper
       end
     end
 
-    register(HackerOneHosted)
+    register(HackerOnePlatform)
   end
 end

@@ -114,7 +114,7 @@ module VdpAtlasScraper
         ep_num = raw_ep&.match?(/\A\d+\z/) ? raw_ep.to_i : numeric_gid(ep["id"])
         ep_id = ep_num.positive? ? ep_num.to_s : (raw_ep || presence(ep["id"]))
 
-        # Minimal external directory reference record: omits the 9 hosted-only
+        # Minimal external directory reference record: omits the 9 platform-only
         # fields that are always null or constant and preserves native HackerOne
         # identifiers plus verified non-prose ExternalProgram metadata.
         Model.external_program(

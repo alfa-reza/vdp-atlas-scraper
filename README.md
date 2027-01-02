@@ -23,7 +23,7 @@ Collects public program metadata and produces normalized JSON datasets for autom
 | [GoBugFree](https://gobugfree.com/programs) | `gobugfree` | — |
 | [HackenProof](https://hackenproof.com/programs) | `hackenproof` | — |
 | [HackerOne (External Directory)](https://hackerone.com/directory/programs) | `hackerone-external` | — |
-| [HackerOne (Hosted)](https://hackerone.com/directory/programs) | `hackerone-hosted` | — |
+| [HackerOne (Platform)](https://hackerone.com/directory/programs) | `hackerone-platform` | — |
 | [Immunefi](https://immunefi.com/bug-bounty/) | `immunefi` | — |
 | [Intigriti](https://www.intigriti.com/programs) | `intigriti` | — |
 | [IssueHunt](https://issuehunt.io/programs) | `issuehunt` | — |
@@ -69,7 +69,7 @@ Each successful scrape produces two files:
 | `<platform>.json` | Normalized program dataset |
 | `<platform>.meta.json` | Scrape integrity metadata used during synchronization |
 
-Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-hosted` (open/paused programs hosted on HackerOne) and `hackerone-external` (external directory references without scope/reward verification). Unknown fields remain `null`, `safe_harbor` defaults to `"unknown"` (Intigriti's official API may emit `"stated"` when `rulesOfEngagement.content.safeHarbour` is true, and Bugcrowd emits `"stated"` or `"partial"` from `data.brief.safeHarborStatus.status`), and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
+Datasets follow the VDP Atlas platform schema. HackerOne is split into `hackerone-platform` (open/paused programs run by HackerOne) and `hackerone-external` (external directory references that HackerOne does not run, without scope/reward verification). Unknown fields remain `null`, `safe_harbor` defaults to `"unknown"` (Intigriti's official API may emit `"stated"` when `rulesOfEngagement.content.safeHarbour` is true, and Bugcrowd emits `"stated"` or `"partial"` from `data.brief.safeHarborStatus.status`), and partial scrape metadata (`status`, `limited`, `sha256`, `failed_ids`) protects existing records during synchronization.
 
 ## Testing & CI
 

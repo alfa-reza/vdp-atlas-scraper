@@ -1307,7 +1307,7 @@ class TestScraperRegressions < Minitest::Test
     end
   end
 
-  def test_hackerone_hosted_includes_open_and_paused_and_excludes_external_disabled
+  def test_hackerone_platform_includes_open_and_paused_and_excludes_external_disabled
     stub_http = Object.new
     dir_html = '<meta name="csrf-token" content="test-csrf">'
 
@@ -1455,16 +1455,16 @@ class TestScraperRegressions < Minitest::Test
       end
     end
 
-    scraper = VdpAtlasScraper::Platforms::HackerOneHosted.new(http: stub_http)
+    scraper = VdpAtlasScraper::Platforms::HackerOnePlatform.new(http: stub_http)
     programs = scraper.scrape
 
     assert_includes queries.first, "_not: { external_program: {} }"
     assert_includes queries.first, "_eq: paused"
     assert_equal 2, programs.length
-    assert_equal ["h1-hosted-104"], scraper.failed_ids
+    assert_equal ["h1-platform-104"], scraper.failed_ids
 
-    p_open = programs.find { |p| p["id"] == "h1-hosted-101" }
-    assert_equal "hackerone-hosted", p_open["platform"]
+    p_open = programs.find { |p| p["id"] == "h1-platform-101" }
+    assert_equal "hackerone-platform", p_open["platform"]
     assert_equal "open", p_open["submission_state"]
     assert_equal true, p_open["offers_bounties"]
     assert_equal 500, p_open["reward_min"]
@@ -1474,7 +1474,7 @@ class TestScraperRegressions < Minitest::Test
     assert_equal 1, p_open["scope_out_count"]
     assert_equal true, p_open["managed"]
 
-    p_paused = programs.find { |p| p["id"] == "h1-hosted-102" }
+    p_paused = programs.find { |p| p["id"] == "h1-platform-102" }
     assert_equal "paused", p_paused["submission_state"]
     assert_equal "government", p_paused["org_type"]
     assert_equal false, p_paused["offers_bounties"]
@@ -1651,7 +1651,7 @@ class TestScraperRegressions < Minitest::Test
     assert_includes err2.message, "repeated cursor"
   end
 
-  def test_hackerone_hosted_records_failed_id_on_graphql_error_or_missing_structured_scopes
+  def test_hackerone_platform_records_failed_id_on_graphql_error_or_missing_structured_scopes
     calls = 0
     stub_http = Object.new
     stub_http.define_singleton_method(:get) do |_url, **_opts|
@@ -1683,10 +1683,10 @@ class TestScraperRegressions < Minitest::Test
       end
     end
 
-    scraper = VdpAtlasScraper::Platforms::HackerOneHosted.new(http: stub_http)
+    scraper = VdpAtlasScraper::Platforms::HackerOnePlatform.new(http: stub_http)
     programs = scraper.scrape
     assert_equal [], programs
-    assert_equal %w[h1-hosted-101 h1-hosted-102], scraper.failed_ids.sort
+    assert_equal %w[h1-platform-101 h1-platform-102], scraper.failed_ids.sort
   end
 
   def test_yeswehack_excludes_disabled_programs
@@ -1825,7 +1825,7 @@ class TestScraperRegressions < Minitest::Test
   end
 
   def test_initial_per_platform_data_and_scopes
-    # 1. HackerOne Hosted: reconciled public GraphQL metadata + bounty_table minimums + scope asset metadata
+    # 1. HackerOne Platform: reconciled public GraphQL metadata + bounty_table minimums + scope asset metadata
     h1_http = Object.new
     h1_http.define_singleton_method(:get) do |_url, **_kw|
       VdpAtlasScraper::HttpClient::Response.new(200, '<meta name="csrf-token" content="tok">', {})
@@ -1925,9 +1925,9 @@ class TestScraperRegressions < Minitest::Test
       VdpAtlasScraper::HttpClient::Response.new(200, body, {})
     end
 
-    h1 = VdpAtlasScraper::Platforms::HackerOneHosted.new(http: h1_http)
+    h1 = VdpAtlasScraper::Platforms::HackerOnePlatform.new(http: h1_http)
     h1_progs = h1.scrape
-    assert_equal 3, VdpAtlasScraper::Platforms::HackerOneHosted.schema_version
+    assert_equal 3, VdpAtlasScraper::Platforms::HackerOnePlatform.schema_version
     assert_equal 1, h1_progs.length
     assert_equal 100, h1_progs[0]["reward_min"]
     assert_equal 15000, h1_progs[0]["reward_max"]
@@ -1947,10 +1947,10 @@ class TestScraperRegressions < Minitest::Test
       "high_minimum" => 2500, "high" => 5000,
       "critical_minimum" => 7500, "critical" => 15000
     }], h1_progs[0].dig("platform_data", "bounty_table")
-    assert_equal "101", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["id"]
-    assert_equal "critical", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["max_severity"]
-    assert_equal "high", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["confidentiality_requirement"]
-    assert_equal "2026-02-01T12:30:00Z", h1.scopes_by_id["h1-hosted-42"]["in_scope"][0]["updated_at"]
+    assert_equal "101", h1.scopes_by_id["h1-platform-42"]["in_scope"][0]["id"]
+    assert_equal "critical", h1.scopes_by_id["h1-platform-42"]["in_scope"][0]["max_severity"]
+    assert_equal "high", h1.scopes_by_id["h1-platform-42"]["in_scope"][0]["confidentiality_requirement"]
+    assert_equal "2026-02-01T12:30:00Z", h1.scopes_by_id["h1-platform-42"]["in_scope"][0]["updated_at"]
 
     # 1b. HackerOne External: offers_rewards, thanks_url, and logo_url (placeholder stripped)
     h1_ext_http = Object.new
@@ -2329,7 +2329,7 @@ class TestScraperRegressions < Minitest::Test
         FileUtils.mkdir_p(scopes_dir)
         synced_at = "2026-12-30"
         {
-          "hackerone-hosted" => [h1_progs, h1.scopes_by_id],
+          "hackerone-platform" => [h1_progs, h1.scopes_by_id],
           "hackerone-external" => [h1_ext_progs, nil],
           "bugcrowd" => [[bc_prog], bc.scopes_by_id],
           "intigriti" => [[ig_prog], ig.scopes_by_id],

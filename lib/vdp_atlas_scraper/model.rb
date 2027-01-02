@@ -49,7 +49,7 @@ module VdpAtlasScraper
     end
 
     # Minimal external directory reference record (e.g. hackerone-external)
-    # omitting hosted-only fields that are always null or constant.
+    # omitting platform-only fields that are always null or constant.
     def self.external_program(platform_data:, **attrs)
       record = {}
       EXTERNAL_FIELDS.each { |f| record[f] = attrs[f.to_sym] }

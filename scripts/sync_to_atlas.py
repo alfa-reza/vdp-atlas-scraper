@@ -288,11 +288,18 @@ def sync_staged_files(
             dst_scopes.unlink()
         updated.append(f"{src.stem}: {len(new_progs)}")
 
-    # Retire legacy monolithic hackerone.json once hackerone-hosted.json is in place.
-    legacy_h1 = dest_dir / "hackerone.json"
-    if legacy_h1.is_file() and (dest_dir / "hackerone-hosted.json").is_file():
-        legacy_h1.unlink()
-        updated.append("hackerone: removed legacy file (migrated to hackerone-hosted)")
+    # Retire legacy HackerOne files once hackerone-platform.json is in place:
+    # the monolithic hackerone.json and the pre-rename hackerone-hosted
+    # dataset with its scope sidecar.
+    if (dest_dir / "hackerone-platform.json").is_file():
+        for legacy in (
+            dest_dir / "hackerone.json",
+            dest_dir / "hackerone-hosted.json",
+            dest_dir / "scopes" / "hackerone-hosted.json",
+        ):
+            if legacy.is_file():
+                legacy.unlink()
+                updated.append(f"hackerone: removed legacy file {legacy.name} (migrated to hackerone-platform)")
 
     return updated, unchanged, skipped_guard
 
